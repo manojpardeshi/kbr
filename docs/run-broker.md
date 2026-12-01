@@ -40,7 +40,7 @@ export KBR_SCRAM_CREDENTIALS_FILE=/etc/kbr/users.json
 kafka-broker --require-security --diskless --listen 0.0.0.0:9093 --advertise kafka.example.com:9093
 ```
 
-Run the Python command as the service account or give it ownership of the generated file. Usernames cannot contain commas or equals signs. The tool prompts for a password per username and creates a mode-0600 file containing salted SCRAM verifiers. The generator uses 32-byte salts and 16,384 iterations, matching the challenge format used for unknown usernames. Imported verifiers with different parameters disclose that difference to a client. To rotate credentials or certificates, prepare replacement files, replace them and restart the process. All SCRAM users have the same Kafka permissions on every branch this process serves. Each can produce, fetch, create topics, and use any consumer group wherever the branch supports that operation. The mirrored root still rejects ordinary Produce. Per-user topic, group and branch ACLs are future work. The separate administrative endpoint uses its own token. In this version the mirror worker’s upstream Kafka connection is unencrypted, including when it uses SASL/PLAIN. Listener TLS protects the client-to-Kbr connection.
+Run the Python command as the service account or give it ownership of the generated file. Usernames cannot contain commas or equals signs. The tool prompts for a password per username and creates a mode-0600 file containing salted SCRAM verifiers. The generator uses 32-byte salts and 16,384 iterations, matching the challenge format used for unknown usernames. Imported verifiers with different parameters disclose that difference to a client. To rotate credentials or certificates, prepare replacement files, replace them and restart the process. All SCRAM users have the same Kafka permissions on every branch this process serves. Each can produce, fetch, create topics, and use any consumer group wherever the branch supports that operation. The mirrored root still rejects ordinary Produce. Per-user topic, group and branch ACLs are future work. The separate administrative endpoint uses its own token. Listener TLS protects client-to-Kbr traffic. Configure the upstream connection separately with the mirror security settings below.
 
 Each secure listener admits up to 16 pending logins, with a 10-second deadline from accept through TLS and SCRAM, and up to 128 established connections. Failed logins are briefly delayed and logged with the peer address and the claimed username when available.
 
@@ -101,7 +101,27 @@ kbr branch create replay --from prod --topic orders
 kafka-broker --diskless --branch replay --listen 127.0.0.1:29092
 ```
 
-For an isolated Kafka listener configured for `SASL_PLAINTEXT` and the PLAIN mechanism, supply `KBR_MIRROR_SASL_USERNAME` and `KBR_MIRROR_SASL_PASSWORD` in the worker’s environment. This mode sends the credentials over an unencrypted connection. The Compose demo uses a private Docker network and disposable credentials. Omitting both variables selects ordinary Kafka plaintext. [Run the mirror demo](../README.md#try-a-writable-fork-of-an-apache-kafka-topic)
+For a TLS-protected source, set the protocol and mechanism explicitly. Use the hostname from the source provider as the bootstrap address. Kbr verifies both the bootstrap certificate and each advertised broker's certificate against its own hostname. It authenticates again on each new connection.
+
+```sh
+export KBR_MIRROR_SECURITY_PROTOCOL=SASL_SSL
+export KBR_MIRROR_SASL_MECHANISM=SCRAM-SHA-512
+export KBR_MIRROR_SASL_USERNAME=mirror
+# Supply KBR_MIRROR_SASL_PASSWORD from your secret store.
+# For a private CA, also set KBR_MIRROR_TLS_CA_FILE to its PEM bundle.
+kafka-broker mirror --source "$APACHE_BOOTSTRAP" --topic orders
+```
+
+| Upstream setting | Supported values |
+| --- | --- |
+| `KBR_MIRROR_SECURITY_PROTOCOL` | `SSL` for TLS-only or `SASL_SSL` for authenticated TLS. The local Compose demo uses `SASL_PLAINTEXT`, and an unconfigured worker uses plain TCP. |
+| `KBR_MIRROR_SASL_MECHANISM` | `SCRAM-SHA-256`, `SCRAM-SHA-512` or `PLAIN` for authenticated TLS. The default SASL mechanism is `PLAIN`. |
+| `KBR_MIRROR_TLS_CA_FILE` | PEM trust bundle. Omit it to use the operating system trust store. |
+| `KBR_MIRROR_SASL_USERNAME`, `KBR_MIRROR_SASL_PASSWORD` | Both are required for SASL. Supplying only the credential pair preserves the existing isolated demo's unencrypted SASL/PLAIN behavior. |
+
+The source transport is tested against stock Apache Kafka 4.4.0. For Amazon MSK's SCRAM option use SHA-512. Confluent Cloud API keys and Azure Event Hubs connection strings use PLAIN over TLS. With Event Hubs, the SAS username is the literal `$ConnectionString`. [MSK SCRAM limitations](https://docs.aws.amazon.com/msk/latest/developerguide/msk-password-limitations.html) · [Confluent Cloud client settings](https://docs.confluent.io/cloud/current/cp-component/clients-cloud-config.html) · [Event Hubs client settings](https://learn.microsoft.com/en-us/azure/event-hubs/apache-kafka-configurations)
+
+The worker sends its client name and version via ApiVersions v3 before SASL. Live vendor qualification is pending. In addition to authentication, the mirror needs the Metadata, DescribeConfigs, ListOffsets and Fetch versions implemented here, stable topic IDs, and the source characteristics described below. The stock Kafka test uses separate bootstrap and advertised hostnames. For both SCRAM mechanisms it verifies read-only source access, resuming from a checkpoint after SIGKILL, and independent writes to a fork. It also checks rejection of incorrect passwords, untrusted CAs and hostname mismatches. Run `tests/interop/mirror-secure.sh` from a source checkout with Docker Compose. [Local mirror demo](../README.md#try-a-writable-fork-of-an-apache-kafka-topic)
 
 On first use, the worker probes each partition at Kafka’s earliest offset before creating the mirror topic in PostgreSQL. A full first batch keeps its original base offset. If retention or `DeleteRecords` has removed part of that batch, the worker skips the records left in it. For example, a batch at offsets 2–3 with a source log start of 3 gives a mirror start of 4. An empty partition starts at its source end offset. Existing mirrors always resume from their durable heads. If the source deletes unread offsets, the worker reports a retention gap.
 
