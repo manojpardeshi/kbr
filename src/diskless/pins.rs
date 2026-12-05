@@ -1,6 +1,6 @@
-use kafka_rust_core::catalog_db::{config, connect, database_error};
+use kafka_rust_core::catalog_db::{Config, config, connect, database_error};
 use kafka_rust_core::lifecycle::{PIN_OBJECTS, UNPIN_OBJECTS};
-use postgres::{Client, Config};
+use postgres::Client;
 use r2d2::{ManageConnection, Pool, PooledConnection};
 use std::io;
 use std::sync::Arc;

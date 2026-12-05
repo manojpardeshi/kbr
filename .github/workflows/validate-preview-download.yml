@@ -1,0 +1,84 @@
+name: Published release validation
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Published release tag
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published tag (defaults to the most recent public release, including previews)
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - '.github/ci/validate-preview-download.sh'
+      - '.github/ci/verify-release-downloads.py'
+      - '.github/ci/publish-binaries.sh'
+      - '.github/ci/package-binaries.sh'
+      - '.github/workflows/validate-preview-download.yml'
+      - '.github/workflows/release-binaries.yml'
+      - 'tests/interop/**'
+      - 'demo/blob-ready.cjs'
+      - 'LICENSE'
+
+permissions:
+  contents: read
+
+jobs:
+  archives:
+    name: Verify published archives
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      manifest_sha256: ${{ steps.verify.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Select the published tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          tag=$REQUESTED_TAG
+          if [[ -z "$tag" ]]; then
+            tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')
+          fi
+          [[ "$tag" =~ ^v[0-9][A-Za-z0-9.+-]*$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Check every published archive and inspect both Linux musl bundles
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: python3 .github/ci/verify-release-downloads.py "$TAG"
+
+  lifecycle:
+    needs: archives
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        userspace: [ubuntu2204, debian12, ubi9]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Download and exercise both released commands
+        env:
+          USERSPACE: ${{ matrix.userspace }}
+          TAG: ${{ needs.archives.outputs.tag }}
+          MANIFEST_SHA256: ${{ needs.archives.outputs.manifest_sha256 }}
+        run: bash .github/ci/validate-preview-download.sh "$USERSPACE" "$TAG"

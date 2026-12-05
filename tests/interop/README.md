@@ -311,6 +311,8 @@ cargo test --locked --all-features object_tests -- --ignored
 
 On the headless Apple M2 Pro with Rust 1.97.0, six librdkafka 2.16.0 producers wrote 300 one-record batches across six partitions with the default 3 ms pack linger. The Azure trace recorded **77 PUTs**, one per committed object. **50 objects** contained batches from multiple partitions. The consumer verified all **300** values, partition numbers and offsets. A single producer issuing writes without overlap produced 300 objects in a separate run.
 
+The packing regression sends 50 synchronized rounds of six writes with a 50 ms packing window by default. It checks that the 300 batches occupy at most 150 objects and verifies cross-partition sharing, the Blob PUTs, and the fetched values and offsets.
+
 The crash test uses a 250 ms linger to place two producers' pending batches in one packed object before SIGKILL. A kill after upload left zero published ranges, and GC removed the object. A kill after the manifest commit left both ranges visible, and GC preserved the object. After restart both producers received retry offset 1 on their own partitions, and a consumer read both original records and both retried records.
 
 The Rust provider tests cover a collector waiting on an in-flight PUT, loss of the upload lock's PostgreSQL session, an Azure PUT arriving after the deletion tombstone, cleanup resumption, retained producer receipts, and the last sibling reference keeping a shared object readable. A deleted branch's old listener remains fenced when the operator recreates its name.

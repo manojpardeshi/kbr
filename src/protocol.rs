@@ -1,6 +1,5 @@
 use std::fmt::Display;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -28,6 +27,7 @@ use crate::{Broker, Topic};
 mod classic;
 mod groups;
 mod modern;
+pub(crate) mod sasl;
 
 const MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
@@ -55,18 +55,22 @@ const DISKLESS_APIS: &[(ApiKey, i16, i16)] = &[
     (ApiKey::ConsumerGroupHeartbeat, 0, 1),
 ];
 
-pub fn serve(mut stream: TcpStream, broker: &Broker) -> io::Result<()> {
-    stream.set_nodelay(true)?;
-    while let Some(frame) = read_frame(&mut stream)? {
-        if let Some(response) = handle_frame(frame, broker)? {
-            stream.write_all(&(response.len() as i32).to_be_bytes())?;
-            stream.write_all(&response)?;
+pub fn serve(mut stream: impl Read + Write, broker: &Broker, secure: bool) -> io::Result<()> {
+    while let Some(frame) = read_frame(&mut stream, MAX_REQUEST_BYTES)? {
+        if let Some(response) = handle_frame(frame, broker, secure)? {
+            write_frame(&mut stream, &response)?;
         }
     }
     Ok(())
 }
 
-fn read_frame(reader: &mut impl Read) -> io::Result<Option<Bytes>> {
+fn write_frame(writer: &mut impl Write, frame: &[u8]) -> io::Result<()> {
+    writer.write_all(&(frame.len() as i32).to_be_bytes())?;
+    writer.write_all(frame)?;
+    writer.flush()
+}
+
+fn read_frame(reader: &mut impl Read, limit: usize) -> io::Result<Option<Bytes>> {
     let mut size = [0; 4];
     loop {
         match reader.read(&mut size[..1]) {
@@ -78,7 +82,7 @@ fn read_frame(reader: &mut impl Read) -> io::Result<Option<Bytes>> {
     }
     reader.read_exact(&mut size[1..])?;
     let size = i32::from_be_bytes(size) as usize;
-    if !(8..=MAX_REQUEST_BYTES).contains(&size) {
+    if !(8..=limit).contains(&size) {
         return Err(invalid_data("invalid Kafka request frame size"));
     }
 
@@ -90,18 +94,19 @@ fn read_frame(reader: &mut impl Read) -> io::Result<Option<Bytes>> {
     Ok(Some(frame.into()))
 }
 
-fn apis(diskless: bool) -> impl Iterator<Item = &'static (ApiKey, i16, i16)> {
+fn apis(diskless: bool, secure: bool) -> impl Iterator<Item = &'static (ApiKey, i16, i16)> {
     SUPPORTED_APIS
         .iter()
         .chain(diskless.then_some(DISKLESS_APIS).into_iter().flatten())
+        .chain(secure.then_some(sasl::APIS).into_iter().flatten())
 }
 
-fn handle_frame(mut frame: Bytes, broker: &Broker) -> io::Result<Option<BytesMut>> {
+fn handle_frame(mut frame: Bytes, broker: &Broker, secure: bool) -> io::Result<Option<BytesMut>> {
     let mut prefix = &frame[..8];
     let key_id = prefix.get_i16();
     let version = prefix.get_i16();
     let correlation_id = prefix.get_i32();
-    let &(api, min, max) = apis(broker.diskless())
+    let &(api, min, max) = apis(broker.diskless(), secure)
         .find(|(api, _, _)| *api as i16 == key_id)
         .ok_or_else(|| invalid_data(format!("unsupported Kafka API key {key_id}")))?;
 
@@ -109,7 +114,7 @@ fn handle_frame(mut frame: Bytes, broker: &Broker) -> io::Result<Option<BytesMut
         // New clients can start with an ApiVersions version we cannot decode.
         // Kafka specifies a version-zero response with the supported range.
         if api == ApiKey::ApiVersions {
-            let response = api_versions(true, broker.diskless());
+            let response = api_versions(true, broker.diskless(), secure);
             return encode_response(api, 0, correlation_id, &response).map(Some);
         }
         return Err(invalid_data(format!(
@@ -130,7 +135,7 @@ fn handle_frame(mut frame: Bytes, broker: &Broker) -> io::Result<Option<BytesMut
                 api,
                 version,
                 correlation_id,
-                &api_versions(false, broker.diskless()),
+                &api_versions(false, broker.diskless(), secure),
             )
         }
         ApiKey::Metadata => encode_response(
@@ -219,6 +224,9 @@ fn handle_frame(mut frame: Bytes, broker: &Broker) -> io::Result<Option<BytesMut
             correlation_id,
             &modern::heartbeat(decode_body(&mut frame, version)?, version, broker),
         ),
+        ApiKey::SaslHandshake | ApiKey::SaslAuthenticate => {
+            return Err(invalid_data("SASL negotiation already completed"));
+        }
         _ => unreachable!("every advertised API has a handler"),
     }?;
     Ok(Some(response))
@@ -277,8 +285,8 @@ fn invalid_data(error: impl Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
-fn api_versions(unsupported_version: bool, diskless: bool) -> ApiVersionsResponse {
-    let api_keys = apis(diskless)
+fn api_versions(unsupported_version: bool, diskless: bool, secure: bool) -> ApiVersionsResponse {
+    let api_keys = apis(diskless, secure)
         .filter(|(api, _, _)| !unsupported_version || *api == ApiKey::ApiVersions)
         .map(|&(api, min, max)| {
             ApiVersion::default()

@@ -32,11 +32,12 @@ def run(endpoint, topic):
         producer = Producer({**config, "enable.idempotence": True, "batch.num.messages": 1,
                              "linger.ms": 0, "message.timeout.ms": 30000})
         acks = []
-        ready.wait(10)
+        producer.list_topics(topic, timeout=10)
         for index in range(partition, 300, 6):
+            ready.wait(35)
             producer.produce(topic, partition=partition, value=str(index).encode(),
                              on_delivery=lambda error, message: acks.append((error, message.offset())))
-        assert producer.flush(35) == 0
+            assert producer.flush(35) == 0
         assert acks == [(None, offset) for offset in range(50)], acks
 
     with ThreadPoolExecutor(max_workers=6) as workers:
@@ -103,6 +104,8 @@ def main():
         endpoint = f"127.0.0.1:{listener.getsockname()[1]}"
     with tempfile.TemporaryDirectory(prefix="kbr-packed-") as directory:
         work = Path(directory)
+        # Give each wave of six independent sockets time to reach the same pack.
+        os.environ.setdefault("KAFKA_PACK_LINGER_MS", "50")
         broker = start_broker(args.broker.resolve(), work, endpoint, "packing")
         try:
             run(endpoint, f"pack-{uuid.uuid4().hex}")

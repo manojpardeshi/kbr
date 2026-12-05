@@ -45,6 +45,10 @@ public final class KafkaInterop {
         String bootstrap = args[1];
         String topic = args[2];
         Path checkpoint = Path.of(args[3]);
+        if (phase.equals("tls-scram")) {
+            SecurityInterop.run(bootstrap, topic, checkpoint);
+            return;
+        }
         if (phase.startsWith("codec-")) {
             CompressionInterop.run(phase, bootstrap, topic);
             return;

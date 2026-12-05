@@ -27,7 +27,10 @@ fn exchange<T: Decodable>(
     broker: &Broker,
 ) -> T {
     let frame = request_frame(api, version, request);
-    let mut response = handle_frame(frame, broker).unwrap().unwrap().freeze();
+    let mut response = handle_frame(frame, broker, false)
+        .unwrap()
+        .unwrap()
+        .freeze();
     let header =
         ResponseHeader::decode(&mut response, api.response_header_version(version)).unwrap();
     assert_eq!(header.correlation_id, 42);
@@ -47,13 +50,16 @@ fn negotiates_versions_and_falls_back_for_newer_clients() {
         .with_client_software_version(StrBytes::from_static_str("1"));
     let response: ApiVersionsResponse = exchange(ApiKey::ApiVersions, 4, &request, &broker);
     assert_eq!(response.error_code, 0);
-    assert_eq!(response.api_keys, api_versions(false, false).api_keys);
+    assert_eq!(
+        response.api_keys,
+        api_versions(false, false, false).api_keys
+    );
 
     let mut newer = BytesMut::new();
     newer.put_i16(ApiKey::ApiVersions as i16);
     newer.put_i16(5);
     newer.put_i32(7);
-    let mut response = handle_frame(newer.freeze(), &broker)
+    let mut response = handle_frame(newer.freeze(), &broker, false)
         .unwrap()
         .unwrap()
         .freeze();
@@ -71,8 +77,8 @@ fn negotiates_versions_and_falls_back_for_newer_clients() {
 
 #[test]
 fn consumer_group_api_versions_are_diskless_only() {
-    let local = api_versions(false, false);
-    let diskless = api_versions(false, true);
+    let local = api_versions(false, false, false);
+    let diskless = api_versions(false, true, false);
     for (api, min, max) in [
         (ApiKey::FindCoordinator, 0, 4),
         (ApiKey::JoinGroup, 0, 9),
@@ -105,7 +111,7 @@ fn consumer_group_api_versions_are_diskless_only() {
         request_frame(ApiKey::OffsetFetch, 9, &OffsetFetchRequest::default()),
     ] {
         assert_eq!(
-            handle_frame(frame, &broker).unwrap_err().kind(),
+            handle_frame(frame, &broker, false).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }
@@ -303,21 +309,30 @@ fn offset_commit_rejects_per_commit_retention() {
 
 #[test]
 fn rejects_invalid_or_incomplete_frames() {
-    assert!(read_frame(&mut &[][..]).unwrap().is_none());
+    assert!(
+        read_frame(&mut &[][..], MAX_REQUEST_BYTES)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
-        read_frame(&mut &(-1_i32).to_be_bytes()[..])
+        read_frame(&mut &(-1_i32).to_be_bytes()[..], MAX_REQUEST_BYTES)
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidData
     );
     assert_eq!(
-        read_frame(&mut &(MAX_REQUEST_BYTES as i32 + 1).to_be_bytes()[..])
-            .unwrap_err()
-            .kind(),
+        read_frame(
+            &mut &(MAX_REQUEST_BYTES as i32 + 1).to_be_bytes()[..],
+            MAX_REQUEST_BYTES
+        )
+        .unwrap_err()
+        .kind(),
         io::ErrorKind::InvalidData
     );
     assert_eq!(
-        read_frame(&mut &[0, 0, 0, 8, 0, 0][..]).unwrap_err().kind(),
+        read_frame(&mut &[0, 0, 0, 8, 0, 0][..], MAX_REQUEST_BYTES)
+            .unwrap_err()
+            .kind(),
         io::ErrorKind::UnexpectedEof
     );
 }

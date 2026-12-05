@@ -89,9 +89,10 @@ def exercise(bin_dir, work, endpoint):
                 for op in ops:
                     dims = {key: op}
                     count = delta(metric + "_count", **dims)
-                    assert count > 0 and delta(metric + "_sum", **dims) > 0
+                    elapsed = delta(metric + "_sum", **dims)
+                    assert count > 0 and elapsed > 0
                     assert delta(metric + "_bucket", **dims, le="+Inf") == count
-                    print(f"METRICS {metric} {key}={op} observations={count:g}")
+                    print(f"METRICS {metric} {key}={op} observations={count:g} elapsed_seconds={elapsed:.9f}")
         expected = {"forks": 1, "branch_deletes": 1, "gc_runs": 1, "gc_objects_deleted": collected}
         for counter, value in expected.items():
             assert delta(f"kbr_catalog_{counter}_total") == value, (counter, value)

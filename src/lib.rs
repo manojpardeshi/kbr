@@ -1,6 +1,7 @@
 #[path = "diskless/blob.rs"]
 pub mod blob;
 pub mod branch;
+mod catalog_tls;
 pub mod lifecycle;
 pub mod metrics;
 
@@ -9,10 +10,11 @@ pub const LICENSE_TEXT: &str = include_str!("../LICENSE");
 
 /// Connection settings shared by the broker and the metadata-only branch client.
 pub mod catalog_db {
-    use postgres::{Client, Config, NoTls, Transaction};
+    use postgres::{Client, Transaction};
     use std::io;
-    use std::time::Duration;
     use uuid::Uuid;
+
+    pub use crate::catalog_tls::Config;
 
     // PostgreSQL error details (including a DSN or query parameters) can contain secrets.
     pub fn database_error(err: postgres::Error) -> io::Error {
@@ -39,13 +41,11 @@ pub mod catalog_db {
     }
 
     pub fn config(url: &str) -> io::Result<Config> {
-        let mut config: Config = url.parse().map_err(database_error)?;
-        config.connect_timeout(Duration::from_secs(5));
-        Ok(config)
+        crate::catalog_tls::parse(url)
     }
 
     pub fn connect(config: &Config) -> io::Result<Client> {
-        let mut client = config.connect(NoTls).map_err(database_error)?;
+        let mut client = crate::catalog_tls::connect(config)?;
         client
             .batch_execute(
                 "SET search_path TO pg_catalog;

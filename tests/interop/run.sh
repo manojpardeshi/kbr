@@ -6,7 +6,7 @@ if [[ $# -ne 4 ]]; then
   exit 2
 fi
 case $1 in
-  write|verify|codec-write|codec-lookup|codec-audit|\
+  write|verify|tls-scram|codec-write|codec-lookup|codec-audit|\
   crash-producer|crash-probe-upload|crash-probe-commit|branch-seed|branch-diverge|branch-audit|\
   groups-seed|groups-classic-commit|groups-classic-audit|groups-consumer-commit|groups-consumer-audit|\
   pit-write|pit-audit|multi-write|multi-audit|partitions-write|partitions-audit) ;;
@@ -26,7 +26,8 @@ checkpoint=$4
 if [[ $checkpoint != /* ]]; then
   checkpoint="$PWD/$checkpoint"
 fi
+# Use the coordinates declared in pom.xml so Maven can skip plugin-prefix lookup.
 exec mvn -q -B -f "$directory/pom.xml" \
   "-Dinterop.build.directory=${KAFKA_INTEROP_BUILD_DIR:-$directory/target}" \
   "-Dinterop.phase=$1" "-Dinterop.bootstrap=$2" \
-  "-Dinterop.topic=$3" "-Dinterop.checkpoint=$checkpoint" compile exec:exec
+  "-Dinterop.topic=$3" "-Dinterop.checkpoint=$checkpoint" compile org.codehaus.mojo:exec-maven-plugin:exec

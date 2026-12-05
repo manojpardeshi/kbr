@@ -69,19 +69,15 @@ impl Blob {
             ));
         }
 
-        let (endpoint, account, key) = if emulator {
-            // The SDK's emulator mode reads a process-wide endpoint. Passing an explicit
-            // path-style URL and the development key keeps configuration local to this client.
+        let (endpoint, account) = if emulator {
             (
                 read("KAFKA_AZURE_ENDPOINT")?.unwrap_or_else(|| EMULATOR_ENDPOINT.to_owned()),
                 EMULATOR_ACCOUNT.to_owned(),
-                EMULATOR_KEY.to_owned(),
             )
         } else {
             (
                 required("KAFKA_AZURE_ENDPOINT")?,
                 required("KAFKA_AZURE_ACCOUNT")?,
-                required("KAFKA_AZURE_ACCESS_KEY")?,
             )
         };
         if !(3..=24).contains(&account.len()) || !lower_alphanumeric(&account) {
@@ -95,11 +91,17 @@ impl Blob {
             .with_allow_http(emulator)
             .with_connect_timeout(Duration::from_secs(5))
             .with_timeout(OPERATION_TIMEOUT);
-        let store = MicrosoftAzureBuilder::new()
+        let builder = configure_credentials(
+            MicrosoftAzureBuilder::new(),
+            &read,
+            emulator,
+            &account,
+            &endpoint,
+        )?;
+        let store = builder
             .with_account(&account)
             .with_container_name(&container)
             .with_endpoint(endpoint.clone())
-            .with_access_key(key)
             .with_client_options(client_options)
             .with_retry(RetryConfig {
                 max_retries: 1,
@@ -275,6 +277,61 @@ fn lower_alphanumeric(value: &str) -> bool {
         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
 }
 
+fn configure_credentials(
+    builder: MicrosoftAzureBuilder,
+    read: impl Fn(&str) -> io::Result<Option<String>>,
+    emulator: bool,
+    account: &str,
+    endpoint: &str,
+) -> io::Result<MicrosoftAzureBuilder> {
+    let mode = read("KAFKA_AZURE_AUTH")?;
+    let client_id = read("KAFKA_AZURE_CLIENT_ID")?;
+    match mode.as_deref().unwrap_or("access-key") {
+        "managed-identity" => {
+            if emulator || read("KAFKA_AZURE_ACCESS_KEY")?.is_some() {
+                return Err(invalid(
+                    "managed identity requires Azure Blob with KAFKA_AZURE_ACCESS_KEY unset",
+                ));
+            }
+            // A storage bearer token is valid beyond one account. Send it only
+            // to that account's canonical public-Azure Blob endpoint.
+            if endpoint != format!("https://{account}.blob.core.windows.net") {
+                return Err(invalid(
+                    "managed identity requires the account's https://ACCOUNT.blob.core.windows.net endpoint",
+                ));
+            }
+            // No shared key, SAS or service principal is supplied to the SDK.
+            // Its IMDS provider selects the VM identity, optionally by client ID.
+            match client_id {
+                None => Ok(builder),
+                Some(id) => {
+                    let id = uuid::Uuid::parse_str(&id)
+                        .map_err(|_| invalid("invalid managed identity client ID"))?;
+                    Ok(builder.with_client_id(id.to_string()))
+                }
+            }
+        }
+        "access-key" => {
+            if client_id.is_some() {
+                return Err(invalid(
+                    "KAFKA_AZURE_CLIENT_ID requires managed-identity authentication",
+                ));
+            }
+            let key = if emulator {
+                EMULATOR_KEY.to_owned()
+            } else {
+                read("KAFKA_AZURE_ACCESS_KEY")?
+                    .filter(|key| !key.is_empty())
+                    .ok_or_else(|| invalid("KAFKA_AZURE_ACCESS_KEY is required"))?
+            };
+            Ok(builder.with_access_key(key))
+        }
+        _ => Err(invalid(
+            "KAFKA_AZURE_AUTH must be access-key or managed-identity",
+        )),
+    }
+}
+
 fn validate_endpoint(value: &str, emulator: bool) -> io::Result<String> {
     let invalid_endpoint = || {
         invalid(if emulator {
@@ -405,6 +462,106 @@ mod tests {
             assert_eq!(
                 result.err().unwrap().to_string(),
                 "KAFKA_BLOB_READ_CONCURRENCY must be 1..16"
+            );
+        }
+    }
+
+    #[test]
+    fn vm_identity_requests_a_storage_token_without_an_account_key() {
+        use object_store::azure::AzureCredential;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        const ID: &str = "351a2b11-1671-47a6-a551-80d69ab91f3e";
+        let imds = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/metadata/identity/oauth2/token",
+            imds.local_addr().unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            for user_assigned in [false, true] {
+                let (mut client, _) = imds.accept().unwrap();
+                let mut lines = BufReader::new(&client).lines().map(Result::unwrap);
+                let first = lines.next().unwrap();
+                let target = first.split_whitespace().nth(1).unwrap();
+                let uri = Url::parse(&format!("http://localhost{target}")).unwrap();
+                let params: std::collections::HashMap<_, _> = uri.query_pairs().collect();
+                assert_eq!(
+                    params["resource"].trim_end_matches('/'),
+                    "https://storage.azure.com"
+                );
+                assert_eq!(
+                    params.get("client_id").map(|s| s.as_ref()),
+                    user_assigned.then_some(ID)
+                );
+                assert!(
+                    lines
+                        .take_while(|s| !s.is_empty())
+                        .any(|s| s.eq_ignore_ascii_case("metadata: true"))
+                );
+                let body = r#"{"access_token":"fixture-token","expires_on":"4102444800"}"#;
+                write!(
+                    client,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        for user_assigned in [false, true] {
+            let config = |key: &str| {
+                Ok(match key {
+                    "KAFKA_AZURE_AUTH" => Some("managed-identity".to_owned()),
+                    "KAFKA_AZURE_CLIENT_ID" if user_assigned => Some(ID.to_owned()),
+                    _ => None,
+                })
+            };
+            let builder = MicrosoftAzureBuilder::new().with_msi_endpoint(&url);
+            let store = configure_credentials(
+                builder,
+                config,
+                false,
+                "example",
+                "https://example.blob.core.windows.net",
+            )
+            .unwrap()
+            .with_account("example")
+            .with_container_name("test")
+            .build()
+            .unwrap();
+            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+            let token = runtime
+                .block_on(store.credentials().get_credential())
+                .unwrap();
+            assert!(
+                matches!(token.as_ref(), AzureCredential::BearerToken(t) if t == "fixture-token")
+            );
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn managed_identity_requires_its_account_endpoint_and_excludes_shared_keys() {
+        for (emulator, shared_key, endpoint) in [
+            (true, false, "https://example.blob.core.windows.net"),
+            (false, true, "https://example.blob.core.windows.net"),
+            (false, false, "https://different.blob.core.windows.net"),
+        ] {
+            let read = |key: &str| {
+                Ok(match key {
+                    "KAFKA_AZURE_AUTH" => Some("managed-identity".to_owned()),
+                    "KAFKA_AZURE_ACCESS_KEY" if shared_key => Some("fixture".to_owned()),
+                    _ => None,
+                })
+            };
+            assert!(
+                configure_credentials(
+                    MicrosoftAzureBuilder::new(),
+                    read,
+                    emulator,
+                    "example",
+                    endpoint
+                )
+                .is_err()
             );
         }
     }

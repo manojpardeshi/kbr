@@ -14,7 +14,7 @@ The source-build Compose demo covers a two-partition Apache Kafka topic and its 
 
 ### 2. Authenticate Kafka clients and use managed identity for Blob · days 3–4
 
-Add a TLS listener with SASL/SCRAM authentication. Keep plaintext as the default for local demos and keep the Azurite fixture working.
+Source builds support TLS and SCRAM-SHA-256 on every Kafka listener. The Java and librdkafka tests cover authenticated writes and reads, bad passwords, untrusted certificates and hostname mismatches. Plaintext and Azurite remain the local demo defaults. VM managed identity has a mock token-service test. The live Azure produce/restart/fetch gate remains open. [Configuration and client settings](docs/run-broker.md#authenticate-kafka-clients-with-tls-and-scram)
 
 **Acceptance.** The stock Java client and librdkafka each produce and fetch over `SASL_SSL` with the same documented SCRAM mechanism and certificate hostname verification. Check that an incorrect password and an untrusted server certificate both fail. On Azure, run the broker with a managed identity granted Blob data access scoped to the benchmark container. Produce, restart the broker and fetch the records with the storage account key absent from the configuration. Document the client settings and identity setup.
 
@@ -28,9 +28,20 @@ The source-build broker exposes an optional HTTP scrape listener. The integratio
 
 **Acceptance.** Run the broker and benchmark client on an Azure VM, using a Blob container and Azure Database for PostgreSQL in the same region. Publish acknowledged records/s and client-side p50 and p99 latency from enqueue to acknowledgment. Report the sample count and per-run results for at least three repetitions. Record the region, VM and database sizes, storage tier, commit, producer settings, record size, partition count and repetitions. Check the returned offsets and publish the raw output with a script that reproduces the workload and instructions to remove the resources. Keep the earlier measurements labeled with their HTTPS round trip from the external host to Central US. [Existing workloads and measurements](docs/faq.md#azure-blob-and-azurite-benchmark)
 
+The funded run will compare default and tuned producer settings at four steady rates, include five-minute and six-partition cases, and measure fork creation and cold reads on a 10 GiB topic. Each managed identity has its own container and catalog. The live identity checks and in-region results are pending. [Run the same-region benchmark](docs/benchmarks/azure-region.md)
+
 ### 5. Verify release downloads · day 7
 
-The preview already ships static musl binaries for Linux x86-64 and ARM64. GitHub Actions publishes the archives and `SHA256SUMS` to the release. Both binaries passed smoke tests on Ubuntu 22.04, Debian 12, Rocky Linux 9 and Amazon Linux 2023. **Direct RHEL 9 verification remains open.** [Release downloads](https://github.com/manojpardeshi/kbr/releases/tag/v0.3.0-preview) · [Publication run](https://github.com/manojpardeshi/kbr/actions/runs/46283029284)
+The public `v0.3.0-preview` release contains five archives. The release validation job checks every archive against the published `SHA256SUMS` and inspects the ELF headers and dynamic dependencies of both `kafka-broker` and `kbr` in each Linux musl archive. The release workflow calls this check after it publishes the assets. To repeat it for an existing tag, run `gh workflow run validate-preview-download.yml -R manojpardeshi/kbr -f tag=v0.3.0-preview`. [Public downloads](https://github.com/manojpardeshi/kbr/releases/tag/v0.3.0-preview) · [Publication run](https://github.com/manojpardeshi/kbr/actions/runs/46283029284)
+
+| Userspace | ARM64 runner | x86-64 runner |
+|---|---|---|
+| Ubuntu 22.04 | Native lifecycle | Native lifecycle |
+| Debian 12 | Native lifecycle | Native lifecycle |
+| Red Hat UBI 9 | Native lifecycle | Native lifecycle |
+| Full RHEL 9 host or VM | Open | Open |
+
+The six lifecycle jobs run containers on GitHub's native Ubuntu 24.04 runner kernels. Each logs the image digest, userspace version, CPU architecture and host kernel. The Java client verifies a shared prefix at offsets 0–41 and distinct acknowledged writes at offset 42. The test then sends SIGKILL to both brokers, keeps PostgreSQL and Azurite running, restarts the brokers, and reads the same prefix and divergent records again. Full RHEL 9 qualification still requires a RHEL host kernel. [All archive checks and six native lifecycle jobs](https://github.com/manojpardeshi/kbr/actions/runs/47536515674) · [Lifecycle script](.github/ci/validate-preview-download.sh)
 
 **Acceptance.** Download the launch candidate from its public release page and verify its checksums. Produce, fork, read divergent records and restart using the published binaries on Ubuntu 22.04, Debian 12 and RHEL 9. Record the OS and architecture for each run and identify emulated runs. Confirm that the release workflow attached the candidate archives and matching checksum manifest automatically.
 

@@ -1,0 +1,11 @@
+{"environment": "headless arm64 macOS", "backend": "Azurite 3.35.0", "postgres": "17.12", "confluent_kafka": "2.16.2", "librdkafka": "2.16.0", "azure_storage_blob": "12.31.1", "broker_commit": "5d592a49ad908dbd6d4f97505dcd88518b0eb956", "broker_sha256": "c4833ccd0f98a72dacab40ce6d551e22774860e523c357382f66829cc634b9c1", "kbr_sha256": "b80c7ae55c29d125f44be06a6aa184d7ef8b8516673b90ab19862ca401d4156c"}
+{"seed_progress_records": 5000}
+{"seed_progress_records": 10000}
+{"seed_progress_records": 15000}
+{"seed_progress_records": 20000}
+{"seed_progress_records": 25000}
+{"seed_progress_records": 30000}
+{"seed_progress_records": 35000}
+{"seed_progress_records": 40000}
+{"backend": "azurite", "topic": "fork-bench-0878b55c88424e01a867a6915f65c83a", "branch": "fork-bench-6a232be0f7b3440299758d49309116b9", "seed_payload_bytes": 10737418240, "seed_seconds": 184.50110512500396, "catalog": {"stored_batch_bytes": 10739029404, "records": 40960, "objects": 13654}, "blob_before_objects": 13718, "blob_before_bytes": 10789368604, "blob_after_objects": 13718, "blob_after_bytes": 10789368604, "blob_bytes_copied": 0, "copy_evidence": "unchanged names, sizes and ETags; empty child manifest", "blob_added_objects": 0, "blob_removed_objects": 0, "fork_seconds": 0.034862999978940934, "fork_cli": "Created branch 'fork-bench-6a232be0f7b3440299758d49309116b9' from parent 'prod' for topic 'fork-bench-0878b55c88424e01a867a6915f65c83a' at exclusive fork offset 40960", "fork_offset_exclusive": 40960, "child_manifest_rows": 0, "read_records": 40960, "read_bytes": 10737418240, "first_record_seconds": 0.05614687502384186, "read_seconds": 47.54303479200462, "read_MB_per_s": 225.84629456186352, "first_read_offset": 0, "last_read_offset": 40959}
+{"trace_window": "first pre-fork list request through final post-fork list response", "container_list_requests": 6, "other_blob_requests": 0}

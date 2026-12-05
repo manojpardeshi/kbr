@@ -5,9 +5,9 @@ use std::io;
 use kafka_protocol::error::ResponseError;
 use kafka_rust_core::branch::ROOT;
 use kafka_rust_core::catalog_db::{
-    config, connect, database_error, prepare_schema, recover_root_history, seal_roots,
+    Config, config, connect, database_error, prepare_schema, recover_root_history, seal_roots,
 };
-use postgres::{Client, Config, GenericClient};
+use postgres::{Client, GenericClient};
 use uuid::Uuid;
 
 use crate::broker::{MAX_PARTITIONS, Topic, valid_name};

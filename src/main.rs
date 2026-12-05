@@ -5,18 +5,19 @@ mod groups;
 mod metrics_http;
 mod mirror;
 mod protocol;
+mod security;
 mod storage;
 mod wake;
 
 use broker::{Broker, Topic};
+use security::login::{LOGIN_TIMEOUT, MAX_ESTABLISHED, MAX_PENDING, Slots};
 use std::env;
 use std::io;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -28,6 +29,7 @@ struct Settings {
     metrics_listen: Option<String>,
     listeners: Vec<String>,
     diskless: bool,
+    require_security: bool,
     branch: String,
     data_dir: PathBuf,
     segment_bytes: u64,
@@ -40,6 +42,7 @@ impl Settings {
         let mut metrics_listen = None;
         let mut listeners = Vec::new();
         let mut diskless = false;
+        let mut require_security = false;
         let mut branch = None;
         let mut data_dir = None;
         let mut segment_bytes = None;
@@ -51,10 +54,14 @@ impl Settings {
             }
             if option == "--help" || option == "-h" {
                 println!(
-                    "kafka-broker [--listen HOST:PORT] [--metrics-listen HOST:PORT] [--diskless [--branch NAME] [--branch-listener NAME,BIND,ADVERTISE]...] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]\n       {}\n       kafka-broker --license",
+                    "kafka-broker [--require-security] [--listen HOST:PORT] [--metrics-listen HOST:PORT] [--diskless [--branch NAME] [--branch-listener NAME,BIND,ADVERTISE]...] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]\n       {}\n       kafka-broker --license\nSet KBR_TLS_CERT_FILE, KBR_TLS_KEY_FILE and KBR_SCRAM_CREDENTIALS_FILE together to require SASL_SSL on every Kafka listener.",
                     mirror::USAGE
                 );
                 return Ok(None);
+            }
+            if option == "--require-security" {
+                require_security = true;
+                continue;
             }
             if option == "--diskless" {
                 diskless = true;
@@ -88,6 +95,7 @@ impl Settings {
         }
         Ok(Some(Self {
             diskless,
+            require_security,
             branch: branch.unwrap_or_else(|| kafka_rust_core::branch::ROOT.to_owned()),
             advertised,
             metrics_listen,
@@ -107,6 +115,7 @@ fn main() -> io::Result<()> {
     let Some(settings) = Settings::parse()? else {
         return Ok(());
     };
+    let security = security::Security::from_env(settings.require_security)?.map(Arc::new);
     let advertised = settings
         .advertised
         .unwrap_or_else(|| settings.listen.clone());
@@ -137,55 +146,70 @@ fn main() -> io::Result<()> {
         metrics_http::start(&address, primary.2.clone())?;
     }
     for (listener, advertise, broker) in listeners {
+        let security = security.clone();
         thread::Builder::new().spawn(move || {
-            if let Err(e) = serve_listener(listener, advertise, broker) {
+            if let Err(e) = serve_listener(listener, advertise, broker, security) {
                 eprintln!("listener stopped: {e}");
                 std::process::exit(1);
             }
         })?;
     }
-    serve_listener(primary.0, primary.1, primary.2)
+    serve_listener(primary.0, primary.1, primary.2, security)
 }
 
 fn serve_listener(
     listener: TcpListener,
     advertised: String,
     broker: Arc<Broker>,
+    security: Option<Arc<security::Security>>,
 ) -> io::Result<()> {
     eprintln!(
-        "broker 1 listening on {}, advertising {advertised}",
-        listener.local_addr()?
+        "broker 1 listening on {}, advertising {advertised} ({})",
+        listener.local_addr()?,
+        if security.is_some() {
+            "SASL_SSL/SCRAM-SHA-256"
+        } else {
+            "PLAINTEXT"
+        }
     );
-    let active = Arc::new(AtomicUsize::new(0));
-    for incoming in listener.incoming() {
-        let stream = match incoming {
-            Ok(s) => s,
+    let pending = Slots::new(MAX_PENDING);
+    let established = Slots::new(MAX_ESTABLISHED);
+    loop {
+        let (stream, peer) = match listener.accept() {
+            Ok(connection) => connection,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
-        if active.load(Ordering::Relaxed) >= 128 {
+        let deadline = Instant::now() + LOGIN_TIMEOUT;
+        let slots = if security.is_some() {
+            &pending
+        } else {
+            &established
+        };
+        let Some(permit) = slots.try_take() else {
             continue;
-        }
+        };
         stream.set_read_timeout(Some(Duration::from_secs(300)))?;
         stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+        stream.set_nodelay(true)?;
+        let security = security.clone();
         let broker = Arc::clone(&broker);
-        let counter = Arc::clone(&active);
-        counter.fetch_add(1, Ordering::Relaxed);
+        let established = established.clone();
         if let Err(error) = thread::Builder::new().spawn(move || {
-            struct Connection(Arc<AtomicUsize>);
-            impl Drop for Connection {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::Relaxed);
+            let result = match security {
+                Some(settings) => {
+                    settings.serve(stream, peer, &broker, deadline, permit, &established)
                 }
-            }
-            let _connection = Connection(counter);
-            if let Err(e) = protocol::serve(stream, &broker) {
+                None => {
+                    let _connection = permit;
+                    protocol::serve(stream, &broker, false)
+                }
+            };
+            if let Err(e) = result {
                 eprintln!("connection closed: {e}");
             }
         }) {
-            active.fetch_sub(1, Ordering::Relaxed);
             eprintln!("could not start connection: {error}");
         }
     }
-    Ok(())
 }
