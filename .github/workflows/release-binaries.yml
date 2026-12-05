@@ -133,3 +133,9 @@ jobs:
         run: |
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then test "$TAG" = "$GITHUB_REF_NAME"; fi
           bash .github/ci/publish-binaries.sh "$TAG" dist
+
+  validate-public-downloads:
+    needs: [assemble, publish]
+    uses: ./.github/workflows/validate-preview-download.yml
+    with:
+      tag: ${{ needs.assemble.outputs.tag }}
