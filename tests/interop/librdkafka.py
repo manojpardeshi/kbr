@@ -135,11 +135,11 @@ def subscribe(endpoint, topic, group, expected_offset, commit=False):
         consumer.close()
 
 
-def start_broker(binary, work, endpoint, attempt, *, branch="prod"):
+def start_broker(binary, work, endpoint, attempt, *, branch="prod", extra_args=()):
     log = work / f"broker-{attempt}.log"
     with log.open("wb") as output:
         broker = subprocess.Popen(
-            [binary, "--diskless", "--branch", branch, "--listen", endpoint, "--advertise", endpoint],
+            [binary, "--diskless", "--branch", branch, "--listen", endpoint, "--advertise", endpoint, *extra_args],
             cwd=work,
             stdout=output,
             stderr=subprocess.STDOUT,

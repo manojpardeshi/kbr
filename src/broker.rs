@@ -322,6 +322,15 @@ impl Broker {
         matches!(self.mode, Mode::Diskless(_))
     }
 
+    pub(crate) fn catalog_activity(
+        &self,
+    ) -> io::Result<Option<kafka_rust_core::catalog_db::CatalogActivity>> {
+        match &self.mode {
+            Mode::Diskless(d) => d.db.activity().map(Some),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn group_catalog(&self) -> Result<&crate::diskless::catalog::Catalog, i16> {
         match &self.mode {
             Mode::Diskless(d) => Ok(&d.db),

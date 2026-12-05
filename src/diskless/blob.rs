@@ -130,6 +130,7 @@ impl Blob {
     pub fn put_packed(&self, key: &str, data: Bytes) -> io::Result<()> {
         let path = blob_path(key)?;
         self.runtime.block_on(async {
+            let timer = crate::metrics::Operation::BlobPut.start();
             let put = self.store.put_opts(
                 &path,
                 data.clone().into(),
@@ -147,6 +148,7 @@ impl Blob {
                     ),
                     error => map_error(error, "Azure Blob upload failed"),
                 })?;
+            drop(timer);
             self.cache.lock().unwrap().insert(key, 0, data);
             Ok(())
         })
@@ -200,12 +202,14 @@ impl Blob {
             return Ok(data);
         }
         let path = blob_path(key)?;
+        let timer = crate::metrics::Operation::BlobReadRange.start();
         let data = tokio::time::timeout(OPERATION_TIMEOUT, self.store.get_range(&path, range))
             .await
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::TimedOut, "Azure Blob range read timed out")
             })?
             .map_err(|error| map_error(error, "Azure Blob range read failed"))?;
+        drop(timer);
         if data.len() as u64 != size {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -236,10 +240,15 @@ impl Blob {
     }
 
     pub fn delete(&self, key: &str) -> io::Result<()> {
+        self.delete_if_exists(key).map(|_| ())
+    }
+
+    pub(crate) fn delete_if_exists(&self, key: &str) -> io::Result<bool> {
         let path = blob_path(key)?;
         self.runtime.block_on(async {
             match tokio::time::timeout(OPERATION_TIMEOUT, self.store.delete(&path)).await {
-                Ok(Ok(())) | Ok(Err(object_store::Error::NotFound { .. })) => Ok(()),
+                Ok(Ok(())) => Ok(true),
+                Ok(Err(object_store::Error::NotFound { .. })) => Ok(false),
                 Ok(Err(error)) => Err(map_error(error, "Azure Blob deletion failed")),
                 Err(_) => Err(io::Error::new(
                     io::ErrorKind::TimedOut,

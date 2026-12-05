@@ -250,6 +250,11 @@ fn fork(
             &[&cluster_id],
         ).map_err(database_error)?;
     }
+    tx.execute(
+        "UPDATE kafka_diskless.catalog_activity SET forks=forks+1 WHERE singleton",
+        &[],
+    )
+    .map_err(database_error)?;
     tx.commit().map_err(database_error)?;
     Ok(offsets)
 }

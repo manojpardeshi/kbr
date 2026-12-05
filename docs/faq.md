@@ -14,7 +14,7 @@ The released preview branches topics written to Kbr. Current source builds also 
 
 ## What’s next?
 
-The source-build demo mirrors a topic from a stock Apache Kafka container using a read-only source principal, then forks it while upstream producers keep writing. Source builds accept Java and librdkafka clients over TLS with SCRAM-SHA-256. The Azure VM managed-identity path has local token-provider tests. Live identity verification, Prometheus metrics and a same-region benchmark are on the launch plan. The static Linux downloads already ship with checksums. [One-week launch plan and acceptance tests](../ROADMAP.md#one-week-launch-plan)
+The source-build demo mirrors a topic from a stock Apache Kafka container using a read-only source principal, then forks it while upstream producers keep writing. Source builds accept Java and librdkafka clients over TLS with SCRAM-SHA-256. The Azure VM managed-identity path has local token-provider tests. Source builds also expose an optional Prometheus endpoint for request rates, latencies and catalog activity. Live identity verification and a same-region benchmark remain on the launch plan. [Prometheus metrics](metrics.md) The static Linux downloads already ship with checksums. [One-week launch plan and acceptance tests](../ROADMAP.md#one-week-launch-plan)
 
 **After the launch milestone**, the roadmap includes multiple diskless brokers, Kafka transactions and Jepsen-style fault testing. The current preview runs a single broker. Its published crash tests cover process loss and restart with PostgreSQL and Blob storage available. [Crash-test scope](../tests/interop/README.md#diskless-crash-recovery)
 

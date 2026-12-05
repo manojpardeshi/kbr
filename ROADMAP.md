@@ -20,6 +20,8 @@ Source builds support TLS and SCRAM-SHA-256 on every Kafka listener. The Java an
 
 ### 3. Expose Prometheus metrics · day 5
 
+The source-build broker exposes an optional HTTP scrape listener. The integration probe exercises a Kafka write and read, reports storage timings, and verifies that catalog activity from separate CLI processes survives a broker restart. [Metrics and reproduction commands](docs/metrics.md)
+
 **Acceptance.** Scrape `/metrics` before and after a workload that produces, fetches, forks, deletes a branch and runs garbage collection. Provide request counters for produce and fetch rates, latency histograms for both request types, timing histograms for Blob and PostgreSQL operations, and counters for fork and GC activity. Show that observations advance for the operations exercised. Use bounded labels. Document each metric’s name, type, unit and labels, plus example queries for request rates and latency percentiles.
 
 ### 4. Benchmark inside one Azure region · day 6

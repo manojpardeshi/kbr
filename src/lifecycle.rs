@@ -67,6 +67,11 @@ pub fn delete_branch(url: &str, name: &str) -> io::Result<()> {
     ] {
         tx.execute(sql, &[&id]).map_err(database_error)?;
     }
+    tx.execute(
+        "UPDATE kafka_diskless.catalog_activity SET branch_deletes=branch_deletes+1 WHERE singleton",
+        &[],
+    )
+    .map_err(database_error)?;
     tx.commit().map_err(database_error)
 }
 
@@ -184,7 +189,8 @@ pub fn collect_objects(url: &str, min_age_secs: u32) -> io::Result<u64> {
             &[],
         )
         .map_err(database_error)?;
-    let mut deleted = 0;
+    let mut collected = 0;
+    let mut deleted = 0_i64;
     for owner in owners {
         let id: Uuid = owner.get(0);
         // The listing also discovers uploads from releases predating inventory.
@@ -204,12 +210,20 @@ pub fn collect_objects(url: &str, min_age_secs: u32) -> io::Result<u64> {
                     tx.execute("UPDATE kafka_diskless.object_inventory SET deleted=true WHERE object_key=$1",&[&key]).map_err(database_error)?;
                     // Persist the publication fence before the irreversible provider call.
                     tx.commit().map_err(database_error)?;
-                    blobs.delete(key)?;
-                    deleted+=1;
+                    if blobs.delete_if_exists(key)? {
+                        deleted += 1;
+                    }
+                    collected += 1;
                 }
             }
             Ok(())
         })?;
     }
-    Ok(deleted)
+    client
+        .execute(
+            "UPDATE kafka_diskless.catalog_activity SET gc_runs=gc_runs+1, gc_objects=gc_objects+$1 WHERE singleton",
+            &[&deleted],
+        )
+        .map_err(database_error)?;
+    Ok(collected)
 }

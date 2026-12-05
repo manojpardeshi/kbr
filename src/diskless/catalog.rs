@@ -279,6 +279,26 @@ impl Catalog {
         Err(STORAGE_ERROR)
     }
 
+    pub(crate) fn activity(&self) -> io::Result<kafka_rust_core::catalog_db::CatalogActivity> {
+        // These counters belong to the catalog even if this listener's branch was deleted.
+        let mut client = self
+            .pool
+            .get()
+            .map_err(|_| io::Error::other("catalog unavailable"))?;
+        let row = client
+            .query_one(
+                "SELECT forks,branch_deletes,gc_runs,gc_objects FROM kafka_diskless.catalog_activity WHERE singleton",
+                &[],
+            )
+            .map_err(database_error)?;
+        Ok(kafka_rust_core::catalog_db::CatalogActivity {
+            forks: row.get(0),
+            branch_deletes: row.get(1),
+            gc_runs: row.get(2),
+            gc_objects: row.get(3),
+        })
+    }
+
     pub fn topics(&self) -> Result<Vec<Topic>, i16> {
         if let Some(child) = &self.child {
             drop(self.connection()?);
@@ -444,6 +464,7 @@ impl Catalog {
     }
 
     pub fn end(&self, name: &str, partition: i32) -> Result<i64, i16> {
+        let _timer = kafka_rust_core::metrics::Operation::PgEndOffset.start();
         Ok(self
             .head(&mut *self.connection()?, name, partition, false)?
             .end)
@@ -555,6 +576,7 @@ impl Catalog {
         from: i64,
         max_bytes: usize,
     ) -> Result<(i64, i64, Vec<Stored>), i16> {
+        let _timer = kafka_rust_core::metrics::Operation::PgFetchRefs.start();
         let mut client = self.connection()?;
         let head = self.head(&mut *client, name, partition, false)?;
         let end = head.end;

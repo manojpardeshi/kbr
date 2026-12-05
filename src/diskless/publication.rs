@@ -56,6 +56,7 @@ impl Catalog {
         &self,
         requests: &[Request<'_>],
     ) -> Result<Vec<Result<i64, i16>>, i16> {
+        let _timer = kafka_rust_core::metrics::Operation::PgPublish.start();
         let mut client = self.connection()?;
         let mut tx = client.transaction().map_err(storage_error)?;
         let mut heads = self.lock_partitions(&mut tx, requests)?;

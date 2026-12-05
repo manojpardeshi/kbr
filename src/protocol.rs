@@ -122,6 +122,11 @@ fn handle_frame(mut frame: Bytes, broker: &Broker, secure: bool) -> io::Result<O
         )));
     }
 
+    let _timer = match api {
+        ApiKey::Produce => kafka_rust_core::metrics::Operation::Produce.start(),
+        ApiKey::Fetch => kafka_rust_core::metrics::Operation::Fetch.start(),
+        _ => None,
+    };
     RequestHeader::decode(&mut frame, api.request_header_version(version)).map_err(invalid_data)?;
     let response = match api {
         ApiKey::ApiVersions => {

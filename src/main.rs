@@ -2,6 +2,7 @@ mod broker;
 mod diskless;
 mod endpoint;
 mod groups;
+mod metrics_http;
 mod mirror;
 mod protocol;
 mod security;
@@ -25,6 +26,7 @@ fn invalid(message: &str) -> io::Error {
 struct Settings {
     listen: String,
     advertised: Option<String>,
+    metrics_listen: Option<String>,
     listeners: Vec<String>,
     diskless: bool,
     require_security: bool,
@@ -37,6 +39,7 @@ impl Settings {
     fn parse() -> io::Result<Option<Self>> {
         let mut listen = "127.0.0.1:9092".to_owned();
         let mut advertised = None;
+        let mut metrics_listen = None;
         let mut listeners = Vec::new();
         let mut diskless = false;
         let mut require_security = false;
@@ -51,7 +54,7 @@ impl Settings {
             }
             if option == "--help" || option == "-h" {
                 println!(
-                    "kafka-broker [--require-security] [--listen HOST:PORT] [--diskless [--branch NAME] [--branch-listener NAME,BIND,ADVERTISE]...] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]\n       {}\n       kafka-broker --license\nSet KBR_TLS_CERT_FILE, KBR_TLS_KEY_FILE and KBR_SCRAM_CREDENTIALS_FILE together to require SASL_SSL on every Kafka listener.",
+                    "kafka-broker [--require-security] [--listen HOST:PORT] [--metrics-listen HOST:PORT] [--diskless [--branch NAME] [--branch-listener NAME,BIND,ADVERTISE]...] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]\n       {}\n       kafka-broker --license\nSet KBR_TLS_CERT_FILE, KBR_TLS_KEY_FILE and KBR_SCRAM_CREDENTIALS_FILE together to require SASL_SSL on every Kafka listener.",
                     mirror::USAGE
                 );
                 return Ok(None);
@@ -67,6 +70,7 @@ impl Settings {
             let value = args.next().ok_or_else(|| invalid("missing option value"))?;
             match option.as_str() {
                 "--listen" => listen = value,
+                "--metrics-listen" => metrics_listen = Some(value),
                 "--advertise" => advertised = Some(value),
                 "--branch" => branch = Some(value),
                 "--branch-listener" => listeners.push(value),
@@ -94,6 +98,7 @@ impl Settings {
             require_security,
             branch: branch.unwrap_or_else(|| kafka_rust_core::branch::ROOT.to_owned()),
             advertised,
+            metrics_listen,
             listeners,
             listen,
             data_dir: data_dir.unwrap_or_else(|| PathBuf::from("data")),
@@ -137,6 +142,9 @@ fn main() -> io::Result<()> {
     }
     // Bind and validate the entire configuration before serving any branch.
     let primary = listeners.remove(0);
+    if let Some(address) = settings.metrics_listen {
+        metrics_http::start(&address, primary.2.clone())?;
+    }
     for (listener, advertise, broker) in listeners {
         let security = security.clone();
         thread::Builder::new().spawn(move || {

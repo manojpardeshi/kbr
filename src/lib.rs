@@ -3,6 +3,7 @@ pub mod blob;
 pub mod branch;
 mod catalog_tls;
 pub mod lifecycle;
+pub mod metrics;
 
 /// Included verbatim in the installed broker and management CLI.
 pub const LICENSE_TEXT: &str = include_str!("../LICENSE");
@@ -55,6 +56,15 @@ pub mod catalog_db {
         Ok(client)
     }
 
+    /// Durable catalog-wide activity since the metrics migration.
+    #[derive(Default, PartialEq, Debug)]
+    pub struct CatalogActivity {
+        pub forks: i64,
+        pub branch_deletes: i64,
+        pub gc_runs: i64,
+        pub gc_objects: i64,
+    }
+
     // Versions 1–5 predate the migration ledger. Adopt that layout once, then
     // advance one immutable, ordered list in the same transaction as the DDL.
     const MIGRATIONS: &[&str] = &[
@@ -69,6 +79,7 @@ pub mod catalog_db {
         include_str!("diskless/offset_metadata.sql"),
         include_str!("diskless/notify_heads.sql"),
         include_str!("diskless/mirror.sql"),
+        include_str!("diskless/activity.sql"),
     ];
     #[cfg(test)]
     #[test]
@@ -99,6 +110,11 @@ pub mod catalog_db {
         let before: String = tx.query_one(notify_sql, &[]).unwrap().get(0);
         prepare_schema(&mut tx).unwrap();
         assert!(schema_current(&mut tx).unwrap());
+        let counters = tx.query_one(
+            "SELECT forks,branch_deletes,gc_runs,gc_objects FROM kafka_diskless.catalog_activity WHERE singleton",
+            &[],
+        ).unwrap();
+        assert!((0..4).all(|column| counters.get::<_, i64>(column) == 0));
         assert_eq!(
             tx.query_one(notify_sql, &[]).unwrap().get::<_, String>(0),
             before
