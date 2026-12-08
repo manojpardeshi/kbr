@@ -45,7 +45,9 @@ The six lifecycle jobs run containers on GitHub's native Ubuntu 24.04 runner ker
 
 **Acceptance.** Download the launch candidate from its public release page and verify its checksums. Produce, fork, read divergent records and restart using the published binaries on Ubuntu 22.04, Debian 12 and RHEL 9. Record the OS and architecture for each run and identify emulated runs. Confirm that the release workflow attached the candidate archives and matching checksum manifest automatically.
 
-### If time permits · 24-hour soak
+### 24-hour soak
+
+The December 7–8 run passed on `fdc81c9` with 172,448 acknowledged parent records verified and 288 fork/delete/GC cycles. Median GC command time rose from 0.274 seconds in the first hour to 6.988 seconds in the last. [Readiness decision, measurements and reproduction](docs/benchmarks/2026-12-08-soak/README.md)
 
 Continuously produce and consume while a second workload creates and deletes branches and runs GC. Check consumed offsets and values against acknowledged writes, including the prefixes pinned by live branches. Publish the full duration, workload, error counts, latency and storage trends, and any mismatches or interruptions alongside the reproduction command.
 
