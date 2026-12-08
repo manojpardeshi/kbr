@@ -1,0 +1,24 @@
+name: Mirror upstream TLS interoperability
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/mirror-security.yml'
+      - 'Cargo.*'
+      - 'src/**'
+      - 'Dockerfile'
+      - 'compose*.yaml'
+      - 'demo/**'
+      - 'tests/interop/mirror*'
+      - 'tests/interop/librdkafka.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  upstream-security:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: tests/interop/mirror-secure.sh

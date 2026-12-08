@@ -1,8 +1,10 @@
+mod transport;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
+use transport::{Connection, Security};
 
 use bytes::{Buf, Bytes, BytesMut};
 use kafka_protocol::error::ResponseError;
@@ -14,8 +16,7 @@ use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
 use kafka_protocol::messages::{
     ApiKey, DescribeConfigsRequest, DescribeConfigsResponse, FetchRequest, FetchResponse,
     ListOffsetsRequest, ListOffsetsResponse, MetadataRequest, MetadataResponse, RequestHeader,
-    ResponseHeader, SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest,
-    SaslHandshakeResponse, TopicName,
+    ResponseHeader, TopicName,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 use uuid::Uuid;
@@ -66,7 +67,7 @@ impl Source {
         }
         let topic = TopicName(StrBytes::from_string(topic.to_owned()));
         let mut wire = Wire {
-            credentials: plain_credentials()?,
+            security: Security::from_env()?,
             ..Wire::default()
         };
         let metadata = metadata(&mut wire, &bootstrap, &topic)?;
@@ -578,9 +579,9 @@ fn decode_metadata(response: MetadataResponse, name: &TopicName) -> io::Result<M
 
 #[derive(Default)]
 struct Wire {
-    streams: HashMap<String, TcpStream>,
+    streams: HashMap<String, Connection>,
     correlation: i32,
-    credentials: Option<Bytes>,
+    security: Security,
 }
 
 impl Wire {
@@ -631,51 +632,11 @@ impl Wire {
             }
         }
         let deadline = Instant::now() + IO_TIMEOUT;
-        let mut stream = connect(address, deadline)?;
-        if let Some(credentials) = &self.credentials {
-            authenticate(&mut stream, credentials, deadline)?;
-        }
+        let mut stream = self.security.connect(address, deadline)?;
         let result = exchange(&mut stream, &frame, api, version, correlation, deadline)?;
         self.streams.insert(address.to_owned(), stream);
         Ok(result)
     }
-}
-
-// SASL/PLAIN on plaintext TCP is for isolated local demos. The SASL exchange
-// must complete on every newly opened bootstrap or partition-leader connection.
-fn plain_credentials() -> io::Result<Option<Bytes>> {
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "set both KBR_MIRROR_SASL_USERNAME and KBR_MIRROR_SASL_PASSWORD to nonempty UTF-8 values",
-        )
-    };
-    match (
-        std::env::var_os("KBR_MIRROR_SASL_USERNAME"),
-        std::env::var_os("KBR_MIRROR_SASL_PASSWORD"),
-    ) {
-        (None, None) => Ok(None),
-        (Some(user), Some(pass)) if !user.is_empty() && !pass.is_empty() => {
-            let user = user.to_str().ok_or_else(invalid)?;
-            let pass = pass.to_str().ok_or_else(invalid)?;
-            Ok(Some(Bytes::from(format!("\0{user}\0{pass}"))))
-        }
-        _ => Err(invalid()),
-    }
-}
-
-fn authenticate(stream: &mut TcpStream, credentials: &Bytes, deadline: Instant) -> io::Result<()> {
-    let handshake = ApiKey::SaslHandshake;
-    let request =
-        SaslHandshakeRequest::default().with_mechanism(StrBytes::from_static_str("PLAIN"));
-    let frame = encode_request(handshake, 1, -1, &request)?;
-    let response: SaslHandshakeResponse = exchange(stream, &frame, handshake, 1, -1, deadline)?;
-    check_error("SaslHandshake", response.error_code)?;
-    let auth = ApiKey::SaslAuthenticate;
-    let request = SaslAuthenticateRequest::default().with_auth_bytes(credentials.clone());
-    let frame = encode_request(auth, 1, -2, &request)?;
-    let response: SaslAuthenticateResponse = exchange(stream, &frame, auth, 1, -2, deadline)?;
-    check_error("SaslAuthenticate", response.error_code)
 }
 
 fn stale_connection(kind: io::ErrorKind) -> bool {
@@ -736,23 +697,32 @@ fn connect(address: &str, deadline: Instant) -> io::Result<TcpStream> {
 }
 
 fn exchange<T: Decodable>(
-    stream: &mut TcpStream,
+    stream: &mut Connection,
     request: &[u8],
     api: ApiKey,
     version: i16,
     correlation: i32,
     deadline: Instant,
 ) -> io::Result<T> {
-    stream.set_write_timeout(Some(time_left(deadline)?))?;
+    stream.set_deadline(deadline);
     stream.write_all(request)?;
+    stream.flush()?;
     let mut size = [0; 4];
-    read_exact(stream, &mut size, deadline)?;
+    stream.read_exact(&mut size)?;
     let size = i32::from_be_bytes(size) as usize;
-    if !(4..=MAX_FRAME).contains(&size) {
+    let limit = if matches!(
+        api,
+        ApiKey::ApiVersions | ApiKey::SaslAuthenticate | ApiKey::SaslHandshake
+    ) {
+        64 * 1024
+    } else {
+        MAX_FRAME
+    };
+    if !(4..=limit).contains(&size) {
         return Err(invalid("invalid upstream Kafka response frame length"));
     }
     let mut frame = vec![0; size];
-    read_exact(stream, &mut frame, deadline)?;
+    stream.read_exact(&mut frame)?;
     let mut frame = Bytes::from(frame);
     let header = ResponseHeader::decode(&mut frame, api.response_header_version(version))
         .map_err(invalid)?;
@@ -777,19 +747,6 @@ fn time_left(deadline: Instant) -> io::Result<Duration> {
         ));
     }
     Ok(remaining)
-}
-
-fn read_exact(stream: &mut TcpStream, mut target: &mut [u8], deadline: Instant) -> io::Result<()> {
-    while !target.is_empty() {
-        stream.set_read_timeout(Some(time_left(deadline)?))?;
-        match stream.read(target) {
-            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-            Ok(count) => target = &mut target[count..],
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
 }
 
 fn check_error(operation: &str, code: i16) -> io::Result<()> {

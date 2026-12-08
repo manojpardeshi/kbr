@@ -131,7 +131,7 @@ Each listener reports its own address and cluster ID, so clients never mix branc
 | Branches | Current end or past instant, many topics at once, isolated consumer groups, deletion | `branch list`, `branch reset`, branches of branches |
 | Storage | PostgreSQL and Azure Blob Storage. Produce and fetch benchmarked against live Azure and Azurite. | Production qualification on Azure, S3 and GCS backends |
 | Operations | Retention by offset, scheduled time- and size-based retention with automatic garbage collection, token-protected admin endpoint on localhost, TLS and SCRAM-SHA-256 for Kafka clients, and [Prometheus metrics](docs/metrics.md) in source builds | Per-user ACLs, multiple brokers |
-| Sources | Topics written to Kbr, plus one delete-retained Apache Kafka topic per mirror worker in source builds | Compacted or transactional source topics, source TLS and managed-service qualification |
+| Sources | Topics written to Kbr, plus one delete-retained Apache Kafka topic per mirror worker in source builds, including verified TLS and SASL/SCRAM or PLAIN | Compacted or transactional source topics and managed-service qualification |
 
 Source builds support Java and librdkafka clients over `SASL_SSL`. The default Compose demo uses plaintext. [Configure certificates and SCRAM credentials](docs/run-broker.md#authenticate-kafka-clients-with-tls-and-scram)
 
