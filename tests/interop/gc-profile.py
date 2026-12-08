@@ -87,7 +87,10 @@ def main():
                         "--before", str(start)], check=True)
         sweep(binary, total - index * 16, 289, 16)
 
-    consumer = Consumer({**config, "group.id": topic, "enable.auto.commit": False})
+    # One cold object per record makes the normal megabyte Fetch wait on
+    # thousands of Blob GETs before delivering its first message.
+    consumer = Consumer({**config, "group.id": topic, "enable.auto.commit": False,
+                         "max.partition.fetch.bytes": 8192})
     try:
         consumer.assign([TopicPartition(topic, 0, 32)])
         for offset in range(32, total):
