@@ -260,6 +260,43 @@ fn gc_rechecks_after_inflight_put_and_resumes_tombstoned_deletes() {
 
 #[test]
 #[ignore = "requires disposable KAFKA_POSTGRES_URL and Azure Blob container"]
+fn gc_discovers_multiple_pages_of_unregistered_objects_and_respects_grace() {
+    let _isolated = GC_TEST.lock().unwrap();
+    let url = std::env::var("KAFKA_POSTGRES_URL").unwrap();
+    let root = Diskless::open(ROOT).unwrap();
+    // 257 objects exercise a full 256-key discovery page and a partial page.
+    let keys: Vec<_> = (0..257)
+        .map(|_| format!("{}/{}.batch", root.cluster_id(), Uuid::new_v4()))
+        .collect();
+    for key in &keys {
+        root.blobs.put_new(key, b"legacy orphan").unwrap();
+    }
+    let mut client = root.db.connection().unwrap();
+    let inventory_count = |client: &mut postgres::Client, deleted: bool| {
+        client
+            .query_one(
+                "SELECT count(*) FROM kafka_diskless.object_inventory
+                 WHERE object_key = ANY($1) AND deleted=$2",
+                &[&keys, &deleted],
+            )
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    collect_objects(&url, 3600).unwrap();
+    assert_eq!(inventory_count(&mut client, false), keys.len() as i64);
+    assert_eq!(root.blobs.get(&keys[0]).unwrap(), b"legacy orphan");
+    collect_objects(&url, 0).unwrap();
+    assert_eq!(inventory_count(&mut client, true), keys.len() as i64);
+    for key in [&keys[0], keys.last().unwrap()] {
+        assert_eq!(
+            root.blobs.get(key).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires disposable KAFKA_POSTGRES_URL and Azure Blob container"]
 fn mirror_packs_publish_exact_offsets_and_fence_conflicting_retries() {
     let _isolated = GC_TEST.lock().unwrap();
     let url = std::env::var("KAFKA_POSTGRES_URL").unwrap();
