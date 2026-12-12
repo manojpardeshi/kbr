@@ -151,6 +151,14 @@ python3 -m venv "$work/python"
 export KAFKA_TEST_PYTHON="$work/python/bin/python"
 "$KAFKA_TEST_PYTHON" -m pip install confluent-kafka==2.16.2 'psycopg[binary]==3.2.12' prometheus-client==0.22.1
 cargo build --release --locked --bins
+stage 'Fork scaling smoke test on a fresh PostgreSQL and Azurite fixture'
+PATH="$postgres_bin:$PATH" BIN_DIR="$PWD/target/release" SOAK_PYTHON="$KAFKA_TEST_PYTHON" \
+  SOAK_NODE_MODULES="$work/npm/node_modules" \
+  bash tests/interop/fork-scaling.sh "$work/fork-scaling" --smoke || {
+    tail -n 60 "$work/fork-scaling/logs/workload.log" >&2
+    exit 1
+  }
+
 stage 'Before-and-after Prometheus scrapes across a writable fork, GC and broker restart'
 "$KAFKA_TEST_PYTHON" tests/interop/metrics.py --bin-dir target/release
 stage 'Java and librdkafka TLS/SCRAM authentication and certificate validation'
