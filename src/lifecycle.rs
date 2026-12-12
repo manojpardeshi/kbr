@@ -176,6 +176,83 @@ fn object_store(client: &mut Client) -> io::Result<Blob> {
     Ok(blobs)
 }
 
+// Bound client memory and the size of each PostgreSQL array parameter. A
+// listing can include keys from before inventory registration was introduced.
+const GC_PAGE_KEYS: usize = 256;
+
+#[derive(Default)]
+struct Sweep {
+    collected: u64,
+    deleted: i64,
+}
+
+impl Sweep {
+    fn visit_keys(
+        &mut self,
+        client: &mut Client,
+        blobs: &Blob,
+        keys: &[String],
+        min_age_secs: u32,
+    ) -> io::Result<()> {
+        client
+            .execute(
+                "INSERT INTO kafka_diskless.object_inventory(object_key)
+                 SELECT unnest($1::text[]) ON CONFLICT DO NOTHING",
+                &[&keys],
+            )
+            .map_err(database_error)?;
+        // An indexed existence probe per listed key avoids scanning the full
+        // root and branch manifests for every inventory page.
+        let candidates = client
+            .query(
+                "SELECT i.object_key FROM kafka_diskless.object_inventory i
+                 LEFT JOIN LATERAL (
+                     SELECT true AS reachable FROM kafka_diskless.reachable_objects r
+                     WHERE r.object_key = i.object_key LIMIT 1
+                 ) live ON true
+                 WHERE i.object_key = ANY($1) AND live.reachable IS NULL
+                   AND i.registered_at <= statement_timestamp() - $2::bigint * interval '1 second'",
+                &[&keys, &i64::from(min_age_secs)],
+            )
+            .map_err(database_error)?;
+        for row in candidates {
+            let key: String = row.get(0);
+            let mut tx = client.transaction().map_err(database_error)?;
+            tx.query_one("SELECT pg_advisory_xact_lock(1801545313,2)", &[])
+                .map_err(database_error)?;
+            tx.query_one(
+                "SELECT deleted FROM kafka_diskless.object_inventory WHERE object_key=$1 FOR UPDATE",
+                &[&key],
+            )
+            .map_err(database_error)?;
+            // A reader or publisher may have finished while this candidate was
+            // waiting on the pin. Recheck with a fresh READ COMMITTED snapshot.
+            if tx
+                .query_opt(
+                    "SELECT 1 FROM kafka_diskless.reachable_objects WHERE object_key=$1 LIMIT 1",
+                    &[&key],
+                )
+                .map_err(database_error)?
+                .is_some()
+            {
+                continue;
+            }
+            tx.execute(
+                "UPDATE kafka_diskless.object_inventory SET deleted=true WHERE object_key=$1",
+                &[&key],
+            )
+            .map_err(database_error)?;
+            // Persist the publication fence before the irreversible provider call.
+            tx.commit().map_err(database_error)?;
+            if blobs.delete_if_exists(&key)? {
+                self.deleted += 1;
+            }
+            self.collected += 1;
+        }
+        Ok(())
+    }
+}
+
 pub fn collect_objects(url: &str, min_age_secs: u32) -> io::Result<u64> {
     let mut client = catalog(url)?;
     let blobs = object_store(&mut client)?;
@@ -189,41 +266,30 @@ pub fn collect_objects(url: &str, min_age_secs: u32) -> io::Result<u64> {
             &[],
         )
         .map_err(database_error)?;
-    let mut collected = 0;
-    let mut deleted = 0_i64;
+    let mut sweep = Sweep::default();
+    let mut keys = Vec::with_capacity(GC_PAGE_KEYS);
     for owner in owners {
         let id: Uuid = owner.get(0);
-        // The listing also discovers uploads from releases predating inventory.
         // A tombstoned key can reappear after a provider timed out during PUT.
         blobs.visit_prefix(&id.to_string(), |key| {
-            if !owned_key(key,id) {return Ok(())}
-            client.execute("INSERT INTO kafka_diskless.object_inventory(object_key) VALUES($1) ON CONFLICT DO NOTHING",&[&key])
-                .map_err(database_error)?;
-            let candidate: bool = client.query_one("SELECT NOT EXISTS(SELECT FROM kafka_diskless.reachable_objects WHERE object_key=$1)
-                AND registered_at <= clock_timestamp() - $2::bigint * interval '1 second' FROM kafka_diskless.object_inventory WHERE object_key=$1",
-                &[&key,&i64::from(min_age_secs)]).map_err(database_error)?.get(0);
-            if candidate {
-                let mut tx = client.transaction().map_err(database_error)?;
-                tx.query_one("SELECT pg_advisory_xact_lock(1801545313,2)",&[]).map_err(database_error)?;
-                tx.query_one("SELECT deleted FROM kafka_diskless.object_inventory WHERE object_key=$1 FOR UPDATE",&[&key]).map_err(database_error)?;
-                if tx.query_opt("SELECT 1 FROM kafka_diskless.reachable_objects WHERE object_key=$1 LIMIT 1",&[&key]).map_err(database_error)?.is_none(){
-                    tx.execute("UPDATE kafka_diskless.object_inventory SET deleted=true WHERE object_key=$1",&[&key]).map_err(database_error)?;
-                    // Persist the publication fence before the irreversible provider call.
-                    tx.commit().map_err(database_error)?;
-                    if blobs.delete_if_exists(key)? {
-                        deleted += 1;
-                    }
-                    collected += 1;
+            if owned_key(key, id) {
+                keys.push(key.to_owned());
+                if keys.len() == GC_PAGE_KEYS {
+                    sweep.visit_keys(&mut client, &blobs, &keys, min_age_secs)?;
+                    keys.clear();
                 }
             }
             Ok(())
         })?;
     }
+    if !keys.is_empty() {
+        sweep.visit_keys(&mut client, &blobs, &keys, min_age_secs)?;
+    }
     client
         .execute(
             "UPDATE kafka_diskless.catalog_activity SET gc_runs=gc_runs+1, gc_objects=gc_objects+$1 WHERE singleton",
-            &[&deleted],
+            &[&sweep.deleted],
         )
         .map_err(database_error)?;
-    Ok(collected)
+    Ok(sweep.collected)
 }

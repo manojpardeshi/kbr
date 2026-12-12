@@ -397,3 +397,15 @@ In a five-second run per concurrency level on the same native host, PostgreSQL 1
 | 32 | 996 | 2,115 |
 
 A separate reader fetched 320 one-record batches from 40 objects with 40 cold GETs. Reading on the writer immediately after upload and repeating the read on the warmed reader each took zero GETs. With eight consumers issuing 96 completed 100 ms empty Fetch requests, the PostgreSQL transaction count fell from 782 to two, including statistics sampling. The short-lived head cache can briefly return the previous empty end on a different broker while its commit notification is in flight. Cross-process writes, retention, branch deletion and reconnecting the notification listener are exercised by the fixture.
+
+### Profile garbage collection
+
+Start one diskless broker against an empty disposable PostgreSQL 17 database and Azurite container, with the same catalog and Blob environment variables exported to the shell. Start PostgreSQL with `shared_preload_libraries=pg_stat_statements` and `track_commit_timestamp=on`. Install the statistics view in that database. Supply separate release builds of the baseline and candidate CLI.
+
+```sh
+psql "$KAFKA_POSTGRES_URL" -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'
+python tests/interop/gc-profile.py --bootstrap 127.0.0.1:9092 \
+  --baseline /path/to/baseline/kbr --candidate /path/to/candidate/kbr
+```
+
+The probe acknowledges one record per object and runs each CLI three times on the same live objects at 32, 512, 2,048 and 21,556 keys. It prints process wall time and SQL calls to discover keys and check reachability. It then adds 288 empty owner prefixes to represent deleted branches, retires 16 records per CLI, and reads every surviving offset and value. Use `--counts 32 512 2048` for a shorter run. Discard the fixture afterward.
