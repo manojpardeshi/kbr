@@ -1,0 +1,136 @@
+name: Qualify candidate 180fd80
+on:
+  push:
+    branches: [validate/rc-180fd80-20261212]
+permissions:
+  contents: read
+env:
+  CANDIDATE: 180fd80816698c34a499d489c6ce97a13302cb7e
+  TAG: v0.3.0-preview
+jobs:
+  package:
+    name: Package ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - name: Package candidate using release procedure
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          echo "Packaging $CANDIDATE for $TARGET"
+          if [[ $TARGET == *-musl ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install --no-install-recommends -y musl-tools
+            rustup target add "$TARGET"
+          fi
+          bash .github/ci/package-binaries.sh "$PWD" "$TAG" "$TARGET" "$PWD/dist"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: kbr-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+  verify:
+    needs: package
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      manifest: ${{ steps.check.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: kbr-*
+          merge-multiple: true
+          path: dist
+      - name: Verify archive set, license and static Linux executables
+        id: check
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          cat SHA256SUMS
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, runpy, tarfile
+          v = runpy.run_path('../.github/ci/verify-release-downloads.py')
+          targets = [*v['MUSL_MACHINES'], 'aarch64-apple-darwin']
+          expected = {f"kbr-{os.environ['TAG']}-{t}.tar.gz" for t in targets}
+          manifest = Path('SHA256SUMS')
+          digests = v['read_manifest'](manifest, expected)
+          for name, digest in digests.items():
+              assert v['sha256'](Path(name)) == digest
+              if name.endswith('-linux-musl.tar.gz'):
+                  v['verify_musl'](Path(name))
+              with tarfile.open(name) as tar:
+                  license = tar.extractfile(name.removesuffix('.tar.gz') + '/LICENSE').read()
+                  assert license == Path('../LICENSE').read_bytes()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              print('manifest=' + v['sha256'](manifest), file=f)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: candidate-downloads-180fd80
+          path: dist/
+          if-no-files-found: error
+  lifecycle:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        userspace: [ubuntu2204, debian12, ubi9]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: candidate-downloads-180fd80
+          path: dist
+      - name: Run release lifecycle with candidate inputs
+        env:
+          USERSPACE: ${{ matrix.userspace }}
+          MANIFEST_SHA256: ${{ needs.verify.outputs.manifest }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          # Substitute only the two publication-specific inputs. All lifecycle
+          # checks and container/client setup come from the pinned candidate.
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path('.github/ci/validate-preview-download.sh')
+          script = source.read_text()
+          for before, after in [
+              ('url=$repo/releases/download/$tag', 'url=file://$GITHUB_WORKSPACE/dist'),
+              ('git --git-dir=release-source.git fetch --no-tags --depth=1 "$repo.git" "refs/tags/$tag"',
+               'git --git-dir=release-source.git fetch --no-tags "$GITHUB_WORKSPACE" "$CANDIDATE"'),
+          ]:
+              assert script.count(before) == 1
+              script = script.replace(before, after)
+          source.with_name('validate-candidate.sh').write_text(script)
+          PY
+          bash .github/ci/validate-candidate.sh "$USERSPACE" "$TAG"
