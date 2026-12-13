@@ -1,58 +1,66 @@
-name: Stock Kafka mirror demo
-
+name: Timed stock Kafka mirror rehearsal
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/mirror.yml'
-      - '.dockerignore'
-      - 'Dockerfile'
-      - 'compose.yaml'
-      - 'compose.mirror.yaml'
-      - 'demo/**'
-      - 'Cargo.*'
-      - 'rust-toolchain.toml'
-      - 'src/**'
-      - 'tests/interop/librdkafka.py'
-      - 'tests/interop/mirror.py'
   workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: Workload duration in seconds
+        type: number
+        required: true
+        default: 30
+      cycle_seconds:
+        description: Interval between interruption and fork checks
+        type: number
+        required: true
+        default: 10
 
 permissions:
   contents: read
 
 jobs:
-  stock-kafka:
+  rehearsal:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+    timeout-minutes: 275
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Prove read-only source access, mirror recovery and writable forks
+      - name: Run the source, mirror and client
+        shell: bash
+        env:
+          DURATION: ${{ inputs.duration_seconds }}
+          INTERVAL: ${{ inputs.cycle_seconds }}
+        run: |
+          set -euo pipefail
+          [[ "$DURATION" =~ ^[1-9][0-9]*$ && "$INTERVAL" =~ ^[1-9][0-9]*$ ]]
+          (( 10 <= INTERVAL && INTERVAL <= DURATION && DURATION <= 14400 ))
+          out="$RUNNER_TEMP/rehearsal"
+          install -d -m 0777 "$out"
+          compose() { docker compose -f compose.yaml -f compose.mirror.yaml "$@"; }
+          compose up --wait -d kafka-source postgres azurite
+          compose build demo
+          compose run --rm -T --no-deps --entrypoint python3 \
+            -v "$PWD/tests/interop/mirror-rehearsal.py:/opt/interop/mirror-rehearsal.py:ro" \
+            -v "$out:/evidence" demo -u /opt/interop/mirror-rehearsal.py \
+            --source kafka-source:9092 --duration-seconds "$DURATION" --cycle-seconds "$INTERVAL" --output /evidence \
+            2>&1 | tee "$RUNNER_TEMP/rehearsal.log"
+      - name: Preserve the Blob trace for independent verification
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
-          compose() { docker compose -f compose.yaml -f compose.mirror.yaml "$@"; }
-          transcript="$RUNNER_TEMP/mirror-demo.log"
-          compose up --build --exit-code-from demo --attach demo 2>&1 | tee "$transcript"
-          demo_container=$(compose ps --all --quiet demo)
-          test "$(docker inspect --format '{{ .State.ExitCode }}' "$demo_container")" = 0
-          grep -F 'MIRROR_TAIL_RETENTION previous_base=2 resumed_at=4 verified_end=6' "$transcript"
-          grep -F 'MIRROR_SOURCE_ACL principal=mirror read=allowed produce=TOPIC_AUTHORIZATION_FAILED' "$transcript"
-          grep -F 'MIRROR_FORK count=2 payload_requests=0 child_manifest_rows=0' "$transcript"
-          grep -F 'MIRROR_HISTORICAL cutoff=' "$transcript" | grep -F 'topics=2 aligned_fork_ends=4,2 aligned_root_ends=6,4'
-          grep -F 'PASS stock Kafka mirror recovery and writable forks' "$transcript"
-      - name: Collect diagnostics and remove mirror stack
+          docker compose -f compose.yaml -f compose.mirror.yaml exec -T azurite cat /trace/access.log \
+            | gzip -c > "$RUNNER_TEMP/azurite-mirror.log.gz"
+      - name: Shut down temporary services
         if: always()
         shell: bash
-        run: |
-          compose() { docker compose -f compose.yaml -f compose.mirror.yaml "$@"; }
-          compose logs --no-color > "$RUNNER_TEMP/mirror-services.log" || true
-          compose down -v
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        run: docker compose -f compose.yaml -f compose.mirror.yaml down -v
+      - name: Preserve observations
         if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: mirror-demo
+          name: mirror-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/mirror-demo.log
-            ${{ runner.temp }}/mirror-services.log
+            ${{ runner.temp }}/rehearsal/*.json
+            ${{ runner.temp }}/rehearsal/*.jsonl
+            ${{ runner.temp }}/rehearsal.log
+            ${{ runner.temp }}/azurite-mirror.log.gz
