@@ -5,7 +5,6 @@ use self::source::Source;
 use crate::diskless::{Diskless, MAX_BATCHES, MirrorWriter, OBJECT_TARGET_BYTES, pack_linger};
 use bytes::Bytes;
 use kafka_rust_core::branch::ROOT;
-use sha2::{Digest, Sha256};
 use std::io;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -111,16 +110,7 @@ fn follow_source(
         if let Some((base, last_epoch, digest)) = tail {
             epoch = Some(last_epoch);
             if base >= start {
-                let batches = source.fetch(partition, base)?;
-                if !batches
-                    .first()
-                    .is_some_and(|bytes| Sha256::digest(bytes)[..] == digest)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("source history differs at {topic}-{partition} offset {base}"),
-                    ));
-                }
+                source.verify_tail(partition, base, next, &digest)?;
             }
         }
         eprintln!(
