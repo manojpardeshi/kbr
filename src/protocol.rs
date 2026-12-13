@@ -554,7 +554,9 @@ fn fetch(request: FetchRequest, version: i16, broker: &Broker) -> FetchResponse 
                         let response =
                             PartitionData::default().with_partition_index(partition.partition);
                         match result {
-                            Ok((start, end, mut records)) => {
+                            Ok(page) => {
+                                hit_limit |= page.at_limit;
+                                let mut records = page.records;
                                 if returned_data && records.len() > limit {
                                     records = Vec::new();
                                     hit_limit = true;
@@ -562,9 +564,13 @@ fn fetch(request: FetchRequest, version: i16, broker: &Broker) -> FetchResponse 
                                 remaining = remaining.saturating_sub(records.len());
                                 returned_data |= !records.is_empty();
                                 response
-                                    .with_high_watermark(end)
-                                    .with_last_stable_offset(end)
-                                    .with_log_start_offset(if version >= 5 { start } else { -1 })
+                                    .with_high_watermark(page.end)
+                                    .with_last_stable_offset(page.end)
+                                    .with_log_start_offset(if version >= 5 {
+                                        page.start
+                                    } else {
+                                        -1
+                                    })
                                     .with_records(Some(records.into()))
                             }
                             Err(error) => {
