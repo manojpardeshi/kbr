@@ -40,6 +40,7 @@ jobs:
           grep -F 'MIRROR_TAIL_RETENTION previous_base=2 resumed_at=4 verified_end=6' "$transcript"
           grep -F 'MIRROR_SOURCE_ACL principal=mirror read=allowed produce=TOPIC_AUTHORIZATION_FAILED' "$transcript"
           grep -F 'MIRROR_FORK count=2 payload_requests=0 child_manifest_rows=0' "$transcript"
+          grep -F 'MIRROR_HISTORICAL cutoff=' "$transcript" | grep -F 'topics=2 aligned_fork_ends=4,2 aligned_root_ends=6,4'
           grep -F 'PASS stock Kafka mirror recovery and writable forks' "$transcript"
       - name: Collect diagnostics and remove mirror stack
         if: always()
