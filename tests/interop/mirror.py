@@ -301,6 +301,49 @@ def wait_heads(catalog, process, expected):
     until(reached, f"durable mirror heads {expected}")
 
 
+def check_tail_retention(binary, source, admin, root_addr, work, env, processes, seeder_auth, mirror_auth, epoch):
+    topic = f"retired-tail-{uuid.uuid4().hex[:12]}"
+    create(admin, topic)
+    allow_mirror_reads(admin, topic, mirror_auth)
+    send(source, topic, fixture(0, 0, 4, "tail", epoch), auth=seeder_auth)
+    delete_before(admin, topic, 2)
+    catalog = Catalog(topic)
+    command = [binary, "mirror", "--source", source, "--topic", topic]
+    initial = launch(command, work, "retired-tail-seed", env)
+    processes.append(initial)
+    wait_heads(catalog, initial, [(2, 4), (0, 0)])
+    stop(initial)
+    # This relation is first read by the resume-time tail lookup, after Kafka
+    # ListOffsets and catalog cursor validation. Wait for that exact query.
+    with subprocess.Popen(catalog.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as lock:
+        try:
+            lock.stdin.write("BEGIN; LOCK kafka_diskless.batches IN ACCESS EXCLUSIVE MODE; SELECT pg_backend_pid();\n")
+            lock.stdin.flush()
+            assert select.select([lock.stdout], [], [], TIMEOUT)[0], "timed out acquiring the tail lookup lock"
+            locker = int(lock.stdout.readline())
+            worker = launch(command, work, "retired-tail", env)
+            processes.append(worker)
+
+            def tail_is_blocked():
+                assert worker.poll() is None, (work / "retired-tail.log").read_text()
+                return catalog.query(f"""
+                    SELECT EXISTS (SELECT FROM pg_stat_activity
+                        WHERE {locker}=ANY(pg_blocking_pids(pid)) AND query LIKE '%b.source_leader_epoch%');
+                """) == "t"
+
+            until(tail_is_blocked, "resume digest lookup after source bounds were sampled")
+            delete_before(admin, topic, 4)  # The committed [2,4) batch disappears; 4 is still readable.
+            assert bounds(source, topic, auth=seeder_auth)[0] == (4, 4)
+        finally:
+            lock.communicate("ROLLBACK;\n", timeout=TIMEOUT)
+            assert lock.returncode == 0
+    send(source, topic, fixture(0, 4, 6, "tail", epoch), auth=seeder_auth)
+    wait_heads(catalog, worker, [(2, 6), (0, 0)])
+    assert read(root_addr, topic, [(2, 6), (0, 0)]) == fixture(0, 2, 6, "tail", epoch)
+    stop(worker)
+    print("MIRROR_TAIL_RETENTION previous_base=2 resumed_at=4 verified_end=6", flush=True)
+
+
 def check_rejects_write(endpoint, topic, expected_error, *, auth=None):
     producer = kafka.Producer({**config(endpoint, auth), "enable.idempotence": False, "message.timeout.ms": 6000})
     result = []
@@ -549,6 +592,8 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         send(source, topic, fixture(0, 0, retention_end, "recreated", epoch), auth=seeder_auth)
         assert bounds(source, topic, auth=seeder_auth)[0] == (0, retention_end)
         expect_refusal("MIRROR_SOURCE_RECREATED", "source cluster or topic ID changed")
+        check_tail_retention(binary, source, admin, root_addr, work, mirror_env, processes,
+                             seeder_auth, mirror_auth, epoch)
     finally:
         for process in reversed(processes):
             stop(process)
