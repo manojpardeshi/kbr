@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime
 import hashlib
+import json
 import os
 from pathlib import Path
 import select
@@ -694,6 +695,13 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         delete_before(admin, topic, retention_end)
         assert bounds(source, topic, auth=seeder_auth)[0] == (retention_end, retention_end)
         expect_refusal("MIRROR_RETENTION_GAP", "source retention gap")
+        status_command = [binary, "mirror", "status", "--source", source, "--topic", topic]
+        sample = json.loads(subprocess.check_output(status_command, env=mirror_env, text=True, timeout=TIMEOUT))
+        assert sample["partitions"][0] == {
+            "partition": 0, "source_start": retention_end, "source_end": retention_end,
+            "mirror_next": followed[0][1], "lag_offsets": None, "state": "retention_gap",
+        }
+        assert sample["partitions"][1]["state"] == "caught_up"
 
         admin.delete_topics([topic], request_timeout=TIMEOUT)[topic].result(TIMEOUT)
         until(lambda: topic not in admin.list_topics(timeout=TIMEOUT).topics, "source topic deletion")
@@ -701,6 +709,9 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         send(source, topic, fixture(0, 0, retention_end, "recreated", epoch), auth=seeder_auth)
         assert bounds(source, topic, auth=seeder_auth)[0] == (0, retention_end)
         expect_refusal("MIRROR_SOURCE_RECREATED", "source cluster or topic ID changed")
+        result = subprocess.run(status_command, env=mirror_env, text=True, capture_output=True, timeout=TIMEOUT)
+        assert result.returncode != 0 and not result.stdout, (result.returncode, result.stdout)
+        assert "source cluster or topic ID changed" in result.stderr, result.stderr
     finally:
         for process in reversed(processes):
             stop(process)
