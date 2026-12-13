@@ -6,7 +6,7 @@ mod pins;
 pub(crate) use packing::{MAX_BATCHES, OBJECT_TARGET_BYTES, Pending, pack_linger};
 pub(crate) mod catalog;
 
-use crate::broker::Topic;
+use crate::broker::{PartitionFetch, Topic};
 use crate::storage::batch;
 use bytes::Bytes;
 use catalog::{BatchRef, Catalog, Stored};
@@ -18,6 +18,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 const STORAGE_ERROR: i16 = 56;
+// One partition response may span many small objects even when it fits the
+// Kafka byte limit. Bound both the Blob work and the SQL manifest scan.
+const MAX_FETCH_RANGES: usize = 64;
+const MAX_FETCH_BATCHES: usize = 512;
 
 pub struct Diskless {
     blobs: Arc<Blob>,
@@ -128,10 +132,18 @@ impl Diskless {
         Ok(packing::Packer::job(name, partition, batch, data))
     }
 
-    fn read_batches(&self, items: &[Stored]) -> Result<Vec<u8>, i16> {
+    fn read_batches(&self, items: &[Stored]) -> Result<(Vec<u8>, bool), i16> {
         let ranges = batch_ranges(items, |key, start, size| {
             self.blobs.cached_range(key, start, size).is_some()
         })?;
+        // A fetch ending exactly at the last visible batch can still wait for
+        // min_bytes. End the long poll early only when the plan omitted data.
+        let at_limit = ranges.len() == MAX_FETCH_RANGES
+            && ranges
+                .iter()
+                .map(|range| range.batches.len())
+                .sum::<usize>()
+                < items.len();
         let mut records = Vec::new();
         self.blobs
             .visit_ranges(
@@ -141,7 +153,7 @@ impl Diskless {
                 |items, bytes| append_batches(&mut records, items, &bytes),
             )
             .map_err(io_failure)?;
-        Ok(records)
+        Ok((records, at_limit))
     }
 
     pub fn fetch(
@@ -150,11 +162,16 @@ impl Diskless {
         p: i32,
         offset: i64,
         max_bytes: usize,
-    ) -> Result<(i64, i64, Vec<u8>), i16> {
+    ) -> Result<PartitionFetch, i16> {
         let _reader = self.readers.pin().map_err(io_failure)?;
-        let (start, end, refs) = self.db.visible_refs(name, p, offset, max_bytes)?;
-        let records = self.read_batches(&refs)?;
-        Ok((start, end, records))
+        let page = self.db.visible_refs(name, p, offset, max_bytes)?;
+        let (records, range_limit) = self.read_batches(&page.batches)?;
+        Ok(PartitionFetch {
+            start: page.start,
+            end: page.end,
+            records,
+            at_limit: page.at_limit || range_limit,
+        })
     }
 
     pub fn end_offset(&self, name: &str, p: i32) -> Result<i64, i16> {
@@ -167,7 +184,7 @@ impl Diskless {
         let mut from = 0;
         while let Some(candidate) = self.db.timestamp_candidate(name, p, from, end, timestamp)? {
             let base = candidate.stored.base;
-            let bytes = self.read_batches(std::slice::from_ref(&candidate.stored))?;
+            let (bytes, _) = self.read_batches(std::slice::from_ref(&candidate.stored))?;
             let mut found = None;
             let summary = batch::validate(&bytes, |delta, ts| {
                 if ts >= timestamp && found.is_none() {
@@ -231,6 +248,9 @@ fn batch_ranges(
             batches: &items[..count],
             bytes: start..end,
         });
+        if ranges.len() == MAX_FETCH_RANGES {
+            break;
+        }
         items = &items[count..];
     }
     Ok(ranges)

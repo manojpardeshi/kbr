@@ -24,11 +24,11 @@ def exact(sock, size):
     return data
 
 
-def fetch(endpoint, topic, timeout_ms=0, offset=0, sent=None):
+def fetch(endpoint, topic, timeout_ms=0, offset=0, sent=None, *, min_bytes=1):
     # Kafka Fetch v5 includes the log start offset, even in an empty response.
     name = topic.encode()
     request = (struct.pack(">hhih", 1, 5, 179, 0)
-               + struct.pack(">iiiibi", -1, timeout_ms, 1, 2**20, 0, 1)
+               + struct.pack(">iiiibi", -1, timeout_ms, min_bytes, 2**20, 0, 1)
                + struct.pack(">h", len(name)) + name
                + struct.pack(">iiqqi", 1, 0, offset, -1, 2**20))
     host, port = endpoint.rsplit(":", 1)
@@ -189,16 +189,29 @@ def packed_reads(reader, writer, comparison_reader=None):
     def read_all(endpoint, source, expected_digest=None):
         begin = os.path.getsize(trace) if trace else None
         before = time.monotonic()
-        error, start, end, records = fetch(endpoint, topic)
+        offset = 0
+        checksum = hashlib.sha256()
+        while offset < total:
+            # The warm reader has 320 cached batch ranges. A capped nonempty
+            # prefix must advance the client even when min_bytes exceeds it.
+            check_cap = source == "cached-reader" and offset == 0 and comparison_reader is None
+            if check_cap:
+                error, start, end, records = fetch(endpoint, topic, timeout_ms=30_000, min_bytes=2**20)
+            else:
+                error, start, end, records = fetch(endpoint, topic, offset=offset)
+            assert (error, start, end) == (0, 0, total) and records
+            pos = 0
+            while pos < len(records):
+                base, length = struct.unpack_from(">qi", records, pos)
+                assert base == offset and length >= 49
+                pos += 12 + length
+                offset += 1
+            assert pos == len(records) and offset <= total
+            if check_cap:
+                assert 0 < offset < total, (offset, total)
+            checksum.update(records)
         elapsed_ms = 1000 * (time.monotonic() - before)
-        assert (error, start, end) == (0, 0, total)
-        pos = 0
-        for offset in range(total):
-            base, length = struct.unpack_from(">qi", records, pos)
-            assert base == offset and length >= 49
-            pos += 12 + length
-        assert pos == len(records)
-        digest = hashlib.sha256(records).digest()
+        digest = checksum.digest()
         if expected_digest is not None:
             assert digest == expected_digest, f"record bytes differ on {source}"
         print(f"fetch={source} fetch_ms={elapsed_ms:.2f}", flush=True)
