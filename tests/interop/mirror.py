@@ -421,6 +421,9 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
             assert bounds(source, topic, auth=seeder_auth) == [(SOURCE_START, LOG_START), (0, 0)]
         root = start_broker(binary, work, root_addr, "mirror-root")
         processes.append(root)
+        check_tail_retention(binary, source, admin, root_addr, work, mirror_env, processes,
+                             seeder_auth, mirror_auth, epoch)
+
         # Initialize empty catalog rows so the fixture can lock one partition before importing data.
         with drop_first_bootstrap(source) as (bootstrap, dropped):
             initialize = launch([binary, "mirror", "--source", bootstrap, "--topic", topic],
@@ -592,8 +595,6 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         send(source, topic, fixture(0, 0, retention_end, "recreated", epoch), auth=seeder_auth)
         assert bounds(source, topic, auth=seeder_auth)[0] == (0, retention_end)
         expect_refusal("MIRROR_SOURCE_RECREATED", "source cluster or topic ID changed")
-        check_tail_retention(binary, source, admin, root_addr, work, mirror_env, processes,
-                             seeder_auth, mirror_auth, epoch)
     finally:
         for process in reversed(processes):
             stop(process)
