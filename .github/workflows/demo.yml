@@ -24,6 +24,7 @@ jobs:
           git rev-parse HEAD >> evidence/environment.txt
           echo "$AZURITE_IMAGE" >> evidence/environment.txt
           docker run -d --name gc-discovery -p 127.0.0.1:23940:10000 "$AZURITE_IMAGE" azurite-blob --blobHost 0.0.0.0 --disableTelemetry
+          timeout 90s bash -ec 'until docker logs gc-discovery 2>&1 | grep -q "Blob service successfully listens"; do sleep 1; done'
           docker image inspect --format '{{.Architecture}} {{.Id}}' "$AZURITE_IMAGE" >> evidence/environment.txt
       - name: Compare paginated traversal and verify the provider access log
         run: |
