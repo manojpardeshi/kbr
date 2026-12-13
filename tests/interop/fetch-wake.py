@@ -24,11 +24,11 @@ def exact(sock, size):
     return data
 
 
-def fetch(endpoint, topic, timeout_ms=0, offset=0, sent=None):
+def fetch(endpoint, topic, timeout_ms=0, offset=0, sent=None, *, min_bytes=1):
     # Kafka Fetch v5 includes the log start offset, even in an empty response.
     name = topic.encode()
     request = (struct.pack(">hhih", 1, 5, 179, 0)
-               + struct.pack(">iiiibi", -1, timeout_ms, 1, 2**20, 0, 1)
+               + struct.pack(">iiiibi", -1, timeout_ms, min_bytes, 2**20, 0, 1)
                + struct.pack(">h", len(name)) + name
                + struct.pack(">iiqqi", 1, 0, offset, -1, 2**20))
     host, port = endpoint.rsplit(":", 1)
@@ -192,7 +192,13 @@ def packed_reads(reader, writer, comparison_reader=None):
         offset = 0
         checksum = hashlib.sha256()
         while offset < total:
-            error, start, end, records = fetch(endpoint, topic, offset=offset)
+            # The warm reader has 320 cached batch ranges. A capped nonempty
+            # prefix must advance the client even when min_bytes exceeds it.
+            check_cap = source == "cached-reader" and offset == 0 and comparison_reader is None
+            if check_cap:
+                error, start, end, records = fetch(endpoint, topic, timeout_ms=30_000, min_bytes=2**20)
+            else:
+                error, start, end, records = fetch(endpoint, topic, offset=offset)
             assert (error, start, end) == (0, 0, total) and records
             pos = 0
             while pos < len(records):
@@ -201,6 +207,8 @@ def packed_reads(reader, writer, comparison_reader=None):
                 pos += 12 + length
                 offset += 1
             assert pos == len(records) and offset <= total
+            if check_cap:
+                assert 0 < offset < total, (offset, total)
             checksum.update(records)
         elapsed_ms = 1000 * (time.monotonic() - before)
         digest = checksum.digest()
