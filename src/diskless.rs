@@ -136,7 +136,14 @@ impl Diskless {
         let ranges = batch_ranges(items, |key, start, size| {
             self.blobs.cached_range(key, start, size).is_some()
         })?;
-        let at_limit = ranges.len() == MAX_FETCH_RANGES;
+        // A fetch ending exactly at the last visible batch can still wait for
+        // min_bytes. End the long poll early only when the plan omitted data.
+        let at_limit = ranges.len() == MAX_FETCH_RANGES
+            && ranges
+                .iter()
+                .map(|range| range.batches.len())
+                .sum::<usize>()
+                < items.len();
         let mut records = Vec::new();
         self.blobs
             .visit_ranges(
