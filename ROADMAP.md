@@ -55,7 +55,7 @@ Continuously produce and consume while a second workload creates and deletes bra
 
 The preview already supports current-head and historical forks across root topics and partitions, including empty partitions. Consumer groups resume independently on each branch. The Compose quickstart verifies distinct writes at offset 42 after restart and collects the branch-only object after deletion. These tests and the two diskless crash windows remain regression checks throughout the week. [Fork and group evidence](tests/interop/README.md#branch-isolated-consumer-groups) · [Crash recovery](tests/interop/README.md#diskless-crash-recovery) · [Quickstart](README.md#quickstart)
 
-The stock Kafka demo exercises two writable children of a mirror and one historical fork across four partitions of two explicitly selected mirrored topics, including a partition with no locally committed records at the cutoff. Sparse offsets and lag reporting remain open. Exercise truncation, retention gaps and topic recreation before widening the supported source configurations. Branch listing, reset with active clients and historical consumer-group checkpoints also remain on the backlog.
+The stock Kafka demo exercises two writable children of a mirror and one historical fork across four partitions of two explicitly selected mirrored topics, including a partition with no locally committed records at the cutoff. The demo rejects retention gaps and replacement source topics. Exercise source truncation and sparse offsets before widening the supported source configurations. Branch listing, reset with active clients and historical consumer-group checkpoints also remain on the backlog.
 
 ### Snapshot and retention rules
 
