@@ -39,6 +39,7 @@ jobs:
           test "$(docker inspect --format '{{ .State.ExitCode }}' "$demo_container")" = 0
           grep -F 'MIRROR_SOURCE_ACL principal=mirror read=allowed produce=TOPIC_AUTHORIZATION_FAILED' "$transcript"
           grep -F 'MIRROR_FORK count=2 payload_requests=0 child_manifest_rows=0' "$transcript"
+          grep -F 'MIRROR_HISTORICAL cutoff=' "$transcript"
           grep -F 'PASS stock Kafka mirror recovery and writable forks' "$transcript"
       - name: Collect diagnostics and remove mirror stack
         if: always()

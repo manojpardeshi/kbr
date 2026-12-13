@@ -2,6 +2,7 @@
 """Exercise mirror recovery and writable forks against a stock Apache Kafka source."""
 import argparse
 from contextlib import contextmanager
+from datetime import datetime
 import hashlib
 import os
 from pathlib import Path
@@ -13,6 +14,8 @@ import subprocess
 import tempfile
 import threading
 import time
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 
 import confluent_kafka as kafka
@@ -254,7 +257,6 @@ class Catalog:
 
     @contextmanager
     def block_publication(self, work, partition):
-        # The lock wait makes the partially published bootstrap observable before SIGKILL.
         log = work / "catalog-lock.log"
         with log.open("w") as output, subprocess.Popen(
             self.args, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT, text=True,
@@ -272,10 +274,14 @@ class Catalog:
 
                 until(locked, f"partition {partition} catalog lock")
                 blocker = int(log.read_text().splitlines()[1])
-                yield lambda: self.query(
-                    f"SELECT EXISTS (SELECT FROM pg_stat_activity WHERE "
-                    f"{blocker}=ANY(pg_blocking_pids(pid)));"
-                ) == "t"
+                # A later waiter can queue behind the publisher rather than the
+                # original lock holder. Count each session in the chain once.
+                yield lambda: int(self.query(f"""
+                    WITH RECURSIVE blocked(pid) AS (
+                        SELECT {blocker} UNION SELECT a.pid FROM pg_stat_activity a
+                        JOIN blocked b ON b.pid=ANY(pg_blocking_pids(a.pid))
+                    ) SELECT count(*)-1 FROM blocked;
+                """))
             finally:
                 transaction.stdin.write("ROLLBACK;\n\\q\n")
                 transaction.stdin.flush()
@@ -315,6 +321,34 @@ def available_endpoint():
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         return f"127.0.0.1:{listener.getsockname()[1]}"
+
+
+def blob_marker(trace, label):
+    """Return byte boundaries of a positively observed request in Azurite's log."""
+    token = f"mirror-fork-{label}-{uuid.uuid4().hex}"
+    endpoint = os.getenv("KAFKA_AZURE_ENDPOINT", "http://127.0.0.1:10000/devstoreaccount1").rstrip("/")
+    request = Request(f"{endpoint}/{os.environ['KAFKA_AZURE_CONTAINER']}/{token}", method="HEAD")
+    with trace.open("rb") as stream:
+        start = stream.seek(0, 2)
+        try:
+            with build_opener(ProxyHandler({})).open(request, timeout=10):
+                pass
+        except HTTPError as error:
+            if error.code not in (400, 403, 404):
+                raise
+            error.close()
+        deadline = time.monotonic() + TIMEOUT
+        while time.monotonic() < deadline:
+            stream.seek(start)
+            for line in iter(stream.readline, b""):
+                if not line.endswith(b"\n"):
+                    break
+                end = stream.tell()
+                if b'"HEAD ' in line and token.encode() in line:
+                    return start, end
+                start = end
+            time.sleep(0.02)
+    raise RuntimeError(f"missing {label} marker in {trace}")
 
 
 @contextmanager
@@ -421,6 +455,13 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
             assert bounds(source, topic, auth=seeder_auth) == bootstrap_bounds
             until(writer_is_blocked, "partition 1 bootstrap publication blocked before its first commit")
             assert catalog.heads() == prefix, catalog.heads()
+            # Kafka has acknowledged partition 1, but the mirror has not committed
+            # it. Capture the catalog clock while both heads are stationary.
+            cutoff = catalog.query("""
+                SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"');
+            """)
+            # epoch is the maximum producer timestamp in every source fixture.
+            assert epoch < datetime.fromisoformat(cutoff.replace("Z", "+00:00")).timestamp() * 1000
             first.kill()
             assert first.wait(TIMEOUT) == -signal.SIGKILL
 
@@ -505,7 +546,29 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         upstream = fixture(0, FORK_END, FORK_END + 2, "source-after-fork", epoch)
         assert bounds(source, topic, auth=seeder_auth) == source_fork_bounds
         assert bounds(root_addr, topic) == fork_bounds
-        send(source, topic, upstream, auth=seeder_auth)
+        historical = f"{topic}-historical"
+        # The publisher uploads before locking partition 0. Queue the historical
+        # fork behind that publication so it must use the earlier cutoff even as
+        # the head advances. With the upload already logged, every request in
+        # the remaining window would violate the zero-request assertion.
+        with catalog.block_publication(work, 0) as waiters:
+            proof_start, upload_start = blob_marker(trace, "before-upload")
+            send(source, topic, upstream, auth=seeder_auth)
+            until(waiters, "mirror publication before the historical fork")
+            until(lambda: b'"PUT ' in trace.read_bytes()[upload_start:], "source publication in the Blob log")
+            _, window_start = blob_marker(trace, "before")
+            command = [kbr, "branch", "create", historical, "--from", "prod", "--topic", topic, "--at", cutoff]
+            cli = launch(command, work, "historical-fork", os.environ)
+            processes.append(cli)
+            until(lambda: waiters() >= 2, "mirror publisher and historical fork waiting together")
+        assert cli.wait(TIMEOUT) == 0, (work / "historical-fork.log").read_text()
+        window_end, marker_end = blob_marker(trace, "after")
+        access = trace.read_bytes()
+        (work / "trace-historical.log").write_bytes(access[proof_start:marker_end])
+        assert window_start == window_end, access[window_start:window_end]
+        assert catalog.branch_partitions(historical).splitlines() == [
+            f"0|{LOG_START}|{PREFIX_END}|{PREFIX_END}|0", "1|0|0|0|0",
+        ]
         followed = [(LOG_START, FORK_END + 2), (0, 6)]
         wait_heads(catalog, resumed, followed)
         split = FORK_END - LOG_START
@@ -524,6 +587,21 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         print(f"MIRROR_ISOLATION offset={FORK_END} root=source-after-fork "
               "children=replay-after-fork,debug-after-fork "
               f"root_end={FORK_END + 2} child_end={FORK_END + 1}", flush=True)
+
+        historical_addr = available_endpoint()
+        child = start_broker(binary, work, historical_addr, historical, branch=historical)
+        processes.append(child)
+        history = fixture(0, LOG_START, PREFIX_END, "source", epoch)
+        assert read(historical_addr, topic, prefix) == history
+        suffixes = fixture(0, PREFIX_END, PREFIX_END + 1, "historical", epoch) + fixture(1, 0, 1, "historical", epoch)
+        send(historical_addr, topic, suffixes)
+        stop(child)
+        restarted = start_broker(binary, work, historical_addr, "historical-restart", branch=historical)
+        processes.append(restarted)
+        assert read(historical_addr, topic, [(LOG_START, PREFIX_END + 1), (0, 1)]) == history + suffixes
+        assert read(root_addr, topic, followed) == expected_followed
+        print(f"MIRROR_HISTORICAL cutoff={cutoff} fork_ends={PREFIX_END},0 root_ends={FORK_END + 2},6 "
+              "payload_requests=0 child_manifest_rows_at_fork=0 restarted=true", flush=True)
 
         stop(resumed)
         followed_manifests = catalog.manifests()
