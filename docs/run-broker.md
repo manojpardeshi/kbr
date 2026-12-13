@@ -132,7 +132,7 @@ One worker can own a topic in a destination catalog. A second worker for that to
 Clients can consume the mirrored root and write to its children. A current-head fork captures the last locally published offset in each partition. For a historical fork, pass an RFC3339 time with its timezone:
 
 ```sh
-kbr branch create replay --from prod --topic orders --at '2026-12-13T09:00:00Z'
+kbr branch create replay --from prod --topic orders --topic payments --at '2026-12-13T09:00:00Z'
 ```
 
 The cutoff uses the time each batch became visible in Kbr's PostgreSQL catalog. A record can already be readable in Apache Kafka and carry a producer timestamp before the cutoff, yet arrive too late to appear in the branch. Every selected partition uses that same cutoff. A partition with no published batch by that time stays empty if it already existed in the mirror catalog. The parent continues following Kafka, and the child can write at its own next offset.

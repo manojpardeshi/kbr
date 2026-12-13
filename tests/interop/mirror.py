@@ -225,8 +225,9 @@ class Catalog:
               FROM kafka_diskless.branch_partitions p
               JOIN kafka_diskless.branch_topics t ON t.topic_id=p.topic_id
               JOIN kafka_diskless.branches c ON c.cluster_id=t.cluster_id
+              JOIN kafka_diskless.topics root ON root.id=t.parent_topic_id
               LEFT JOIN kafka_diskless.branch_batches b ON b.partition_id=p.id
-             WHERE c.name=:'branch' GROUP BY p.id ORDER BY p.partition_index;
+             WHERE c.name=:'branch' AND root.name=:'topic' GROUP BY p.id ORDER BY p.partition_index;
         """, branch=branch)
 
     @contextmanager
@@ -434,9 +435,9 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
             other = launch([binary, "mirror", "--source", source, "--topic", aligned],
                            work, "mirror-aligned", mirror_env)
             processes.append(other)
-            wait_heads(Catalog(aligned), other, [(2, 4), (0, 0)])
+            aligned_catalog = Catalog(aligned)
+            wait_heads(aligned_catalog, other, [(2, 4), (0, 0)])
             assert read(root_addr, aligned, [(2, 4), (0, 0)]) == fixture(0, 2, 4, "aligned", epoch)
-            stop(other)
             assert initialize.poll() is None
             stop(initialize)
         print(f"MIRROR_BOOTSTRAP source_start={SOURCE_START} catalog_start={LOG_START} "
@@ -455,8 +456,12 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
             assert bounds(source, topic, auth=seeder_auth) == bootstrap_bounds
             until(writer_is_blocked, "partition 1 bootstrap publication blocked before its first commit")
             assert catalog.heads() == prefix, catalog.heads()
-            # Kafka has acknowledged partition 1, but the mirror has not committed
-            # it. Capture the catalog clock while both heads are stationary.
+            # The first worker is blocked with uncommitted data on partition 1.
+            # The second worker can still publish independently before the cutoff.
+            aligned_prefix = [(2, 4), (0, 2)]
+            send(source, aligned, fixture(1, 0, 2, "aligned", epoch), auth=seeder_auth)
+            wait_heads(aligned_catalog, other, aligned_prefix)
+            assert writer_is_blocked() and catalog.heads() == prefix
             cutoff = catalog.query("""
                 SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"');
             """)
@@ -479,6 +484,12 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
             processes.append(resumed)
             wait_heads(catalog, resumed, fork_bounds)
             assert publication_calls() > 1, "expected the timed-out publication to retry"
+        # Both workers are running. Advance the second topic beyond the same
+        # cutoff before creating the branch, including its other partition.
+        aligned_followed = [(2, 6), (0, 4)]
+        aligned_later = fixture(0, 4, 6, "aligned", epoch) + fixture(1, 2, 4, "aligned", epoch)
+        send(source, aligned, aligned_later, auth=seeder_auth)
+        wait_heads(aligned_catalog, other, aligned_followed)
         inherited = fixture(0, LOG_START, FORK_END, "source", epoch) + fixture(1, 0, 6, "source", epoch)
         # librdkafka's reference consumer uses a group coordinator even with manual
         # assignment. Read snapshots as the seeder so the mirror needs only topic ACLs.
@@ -557,7 +568,8 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
             until(waiters, "mirror publication before the historical fork")
             until(lambda: b'"PUT ' in trace.read_bytes()[upload_start:], "source publication in the Blob log")
             _, window_start = blob_marker(trace, "before")
-            command = [kbr, "branch", "create", historical, "--from", "prod", "--topic", topic, "--at", cutoff]
+            command = [kbr, "branch", "create", historical, "--from", "prod",
+                       "--topic", topic, "--topic", aligned, "--at", cutoff]
             cli = launch(command, work, "historical-fork", os.environ)
             processes.append(cli)
             until(lambda: waiters() >= 2, "mirror publisher and historical fork waiting together")
@@ -568,6 +580,9 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         assert window_start == window_end, access[window_start:window_end]
         assert catalog.branch_partitions(historical).splitlines() == [
             f"0|{LOG_START}|{PREFIX_END}|{PREFIX_END}|0", "1|0|0|0|0",
+        ]
+        assert aligned_catalog.branch_partitions(historical).splitlines() == [
+            "0|2|4|4|0", "1|0|2|2|0",
         ]
         followed = [(LOG_START, FORK_END + 2), (0, 6)]
         wait_heads(catalog, resumed, followed)
@@ -595,12 +610,25 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         assert read(historical_addr, topic, prefix) == history
         suffixes = fixture(0, PREFIX_END, PREFIX_END + 1, "historical", epoch) + fixture(1, 0, 1, "historical", epoch)
         send(historical_addr, topic, suffixes)
+        aligned_p0 = fixture(0, 2, 4, "aligned", epoch)
+        aligned_p1 = fixture(1, 0, 2, "aligned", epoch)
+        assert read(historical_addr, aligned, aligned_prefix) == aligned_p0 + aligned_p1
+        aligned_writes = fixture(0, 4, 5, "child-aligned", epoch) + fixture(1, 2, 3, "child-aligned", epoch)
+        send(historical_addr, aligned, aligned_writes)
         stop(child)
         restarted = start_broker(binary, work, historical_addr, "historical-restart", branch=historical)
         processes.append(restarted)
         assert read(historical_addr, topic, [(LOG_START, PREFIX_END + 1), (0, 1)]) == history + suffixes
+        assert read(historical_addr, aligned, [(2, 5), (0, 3)]) == (
+            aligned_p0 + aligned_writes[:1] + aligned_p1 + aligned_writes[1:]
+        )
         assert read(root_addr, topic, followed) == expected_followed
+        aligned_expected = fixture(0, 2, 6, "aligned", epoch) + fixture(1, 0, 4, "aligned", epoch)
+        assert read(source, aligned, aligned_followed, auth=seeder_auth) == aligned_expected
+        assert read(root_addr, aligned, aligned_followed) == aligned_expected
+        assert other.poll() is None
         print(f"MIRROR_HISTORICAL cutoff={cutoff} fork_ends={PREFIX_END},0 root_ends={FORK_END + 2},6 "
+              "topics=2 aligned_fork_ends=4,2 aligned_root_ends=6,4 "
               "payload_requests=0 child_manifest_rows_at_fork=0 restarted=true", flush=True)
 
         stop(resumed)
