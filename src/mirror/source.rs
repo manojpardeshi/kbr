@@ -62,7 +62,7 @@ impl Source {
         if bootstrap.iter().any(String::is_empty) || topic.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "mirror requires plaintext Kafka host:port endpoints and a source topic",
+                "mirror requires Kafka host:port endpoints and a source topic",
             ));
         }
         let topic = TopicName(StrBytes::from_string(topic.to_owned()));
@@ -149,9 +149,20 @@ impl Source {
     }
 
     pub fn bounds(&mut self) -> io::Result<Vec<(i64, i64)>> {
+        self.bounds_around(|| Ok(())).map(|(bounds, ())| bounds)
+    }
+
+    /// Take all lower bounds before the sample and all upper bounds after it.
+    /// An active mirror can never appear ahead solely because its catalog head
+    /// was sampled after a stale source end.
+    pub fn bounds_around<T>(
+        &mut self,
+        sample: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<(Vec<(i64, i64)>, T)> {
         self.refresh()?;
         self.check_cleanup_policy()?;
         let lower = self.list_offsets(EARLIEST)?;
+        let sampled = sample()?;
         let upper = self.list_offsets(LATEST)?;
         // ListOffsets identifies topics by name. Fence the preceding calls with UUID checks.
         self.refresh()?;
@@ -162,7 +173,7 @@ impl Source {
         for (observed, &bounds) in self.observed.iter_mut().zip(&bounds) {
             *observed = Some(bounds);
         }
-        Ok(bounds)
+        Ok((bounds, sampled))
     }
 
     fn list_offsets(&mut self, timestamp: i64) -> io::Result<Vec<i64>> {

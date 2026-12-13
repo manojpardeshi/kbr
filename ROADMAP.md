@@ -12,6 +12,8 @@ The source-build Compose demo covers a two-partition Apache Kafka topic and its 
 
 **Acceptance.** From a fresh clone, run a Compose demo with a pinned stock Apache Kafka 4.x container. Write keyed records with values, timestamps and ordered headers using a separate producer. Show that the mirror’s source credential can read the topic and is denied a Produce request. Kill the mirror partway through bootstrap, append more source records and restart it. Compare the source and mirrored partition offsets, keys, values, headers and timestamps. Fork while the mirror continues following the source. Read the shared prefix and then distinct values at the same next offset on the mirror and the child. Capture the object-store trace showing zero payload copies during fork creation.
 
+Source builds can sample per-partition mirror lag with a read-only PostgreSQL login, even while the worker is stopped. The stock Kafka fixture observes three offsets of lag after SIGKILL and zero after catch-up. [Status command and output](docs/run-broker.md#measure-mirror-lag)
+
 ### 2. Authenticate Kafka clients and use managed identity for Blob · days 3–4
 
 Source builds support TLS and SCRAM-SHA-256 on every Kafka listener. The Java and librdkafka tests cover authenticated writes and reads, bad passwords, untrusted certificates and hostname mismatches. Plaintext and Azurite remain the local demo defaults. VM managed identity has a mock token-service test. The live Azure produce/restart/fetch gate remains open. [Configuration and client settings](docs/run-broker.md#authenticate-kafka-clients-with-tls-and-scram)
