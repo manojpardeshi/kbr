@@ -655,7 +655,7 @@ impl Catalog {
                     .ok_or(STORAGE_ERROR)?;
             }
         }
-        page.at_limit = remaining == 0 || page.batches.len() == super::MAX_FETCH_BATCHES;
+        page.at_limit = base < end;
         Ok(page)
     }
 }
@@ -795,6 +795,11 @@ mod tests {
         assert_eq!(rest.batches[0].base, 2 * cap as i64);
         assert_eq!(rest.end, page.end);
         assert!(!rest.at_limit);
+        let exact = child
+            .visible_refs(&name, 0, 2 * (total - cap) as i64, usize::MAX)
+            .unwrap();
+        assert_eq!(exact.batches.len(), cap);
+        assert!(!exact.at_limit);
         let oversized = child.visible_refs(&name, 0, 1, 1).unwrap();
         assert_eq!(oversized.batches.len(), 1);
         assert_eq!(oversized.batches[0].base, 0);
