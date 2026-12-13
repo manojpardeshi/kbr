@@ -37,6 +37,7 @@ jobs:
           compose up --build --exit-code-from demo --attach demo 2>&1 | tee "$transcript"
           demo_container=$(compose ps --all --quiet demo)
           test "$(docker inspect --format '{{ .State.ExitCode }}' "$demo_container")" = 0
+          grep -F 'MIRROR_TAIL_RETENTION previous_base=2 resumed_at=4 verified_end=6' "$transcript"
           grep -F 'MIRROR_SOURCE_ACL principal=mirror read=allowed produce=TOPIC_AUTHORIZATION_FAILED' "$transcript"
           grep -F 'MIRROR_FORK count=2 payload_requests=0 child_manifest_rows=0' "$transcript"
           grep -F 'PASS stock Kafka mirror recovery and writable forks' "$transcript"
