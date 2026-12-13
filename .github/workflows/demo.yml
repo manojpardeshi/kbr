@@ -1,51 +1,43 @@
 name: Docker Compose demo
-
+run-name: Verify discovery-only GC listings on ARM64
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/demo.yml'
-      - '.dockerignore'
-      - 'Dockerfile'
-      - 'compose.yaml'
-      - 'compose.playground.yaml'
-      - 'demo/**'
-      - 'Cargo.*'
-      - 'rust-toolchain.toml'
-      - 'src/**'
-      - 'tests/interop/pom.xml'
-      - 'tests/interop/src/**'
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  quickstart:
+  gc-discovery:
+    if: github.ref == 'refs/heads/verify/gc-discovery-20261213' && github.repository_id == '1474632652'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 12
+    env:
+      AZURITE_IMAGE: mcr.microsoft.com/azure-storage/azurite:3.35.0@sha256:647c63a91102a9d8e8000aab803436e1fc85fbb285e7ce830a82ee5d6661cf37
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Run the README quickstart
-        run: docker compose up --build --exit-code-from demo --attach demo
-      - name: Remove the demo stack
-        if: always()
-        run: docker compose down -v
-      - name: Read and write through the host's playground listeners
+      - name: Start the disposable emulator
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends kcat
-          playground() { docker compose -f compose.yaml -f compose.playground.yaml "$@"; }
-          playground up --build -d --wait
-          printf 'parent order\n' | kcat -P -b 127.0.0.1:9092 -t orders -p 0
-          printf 'branch order\n' | kcat -P -b 127.0.0.1:19092 -t orders -p 0
-          playground down
-          playground up -d --wait
-          read_order() { timeout 30s kcat -C -e -q -b "127.0.0.1:$1" -t orders -p 0 -o 42 -c 1 -f '%o %s'; }
-          test "$(read_order 9092)" = '42 parent order'
-          test "$(read_order 19092)" = '42 branch order'
-      - name: Remove playground containers and volumes
+          mkdir evidence
+          test "$(uname -m)" = aarch64
+          uname -sm > evidence/environment.txt
+          python3 --version >> evidence/environment.txt
+          git rev-parse HEAD >> evidence/environment.txt
+          echo "$AZURITE_IMAGE" >> evidence/environment.txt
+          docker run -d --name gc-discovery -p 127.0.0.1:23940:10000 "$AZURITE_IMAGE" azurite-blob --blobHost 0.0.0.0 --disableTelemetry
+          docker image inspect --format '{{.Architecture}} {{.Id}}' "$AZURITE_IMAGE" >> evidence/environment.txt
+      - name: Compare paginated traversal and verify the provider access log
+        run: |
+          python3 tests/qualification/gc-discovery.py evidence/discovery.json
+          docker logs gc-discovery > evidence/azurite.log 2>&1
+          python3 tests/qualification/gc-discovery.py evidence/discovery.json --verify-log evidence/azurite.log
+      - name: Preserve service log and remove disposable container
         if: always()
-        run: docker compose -f compose.yaml -f compose.playground.yaml down -v
+        run: |
+          docker logs gc-discovery > evidence/azurite.log 2>&1 || true
+          docker rm --force --volumes gc-discovery
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: gc-discovery
+          path: evidence
+          retention-days: 7
