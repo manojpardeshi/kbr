@@ -42,7 +42,7 @@ test "$(uname -m)" = aarch64
 docker pull --platform linux/arm64 "$image"
 {
   printf 'host='; uname -srmo
-  docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}} {{join .RepoDigests " "}}' "$image"
+  docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}} {{json .RepoDigests}}' "$image"
   docker run --rm --network none --platform linux/arm64 --entrypoint sh "$image" -ec '
     . /etc/os-release; test "$ID:$VERSION_ID:$(uname -m)" = debian:12:aarch64
     printf "container=%s %s arch=%s\n" "$ID" "$VERSION_ID" "$(uname -m)"

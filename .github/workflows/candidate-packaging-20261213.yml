@@ -85,7 +85,7 @@ jobs:
           for image in ubuntu:22.04 debian:12-slim registry.access.redhat.com/ubi9/ubi:latest; do
             docker pull --platform "$PLATFORM" "$image"
             name_key=${image//[^[:alnum:]]/_}
-            image_info=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}} {{join .RepoDigests " "}}' "$image")
+            image_info=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}} {{json .RepoDigests}}' "$image")
             [[ $image_info == "$PLATFORM "* ]]
             {
               printf 'image=%s %s\n' "$image" "$image_info"
