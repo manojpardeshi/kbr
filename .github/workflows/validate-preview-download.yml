@@ -59,8 +59,40 @@ jobs:
           TAG: ${{ steps.release.outputs.tag }}
         run: python3 .github/ci/verify-release-downloads.py "$TAG"
 
+  harness:
+    name: Build the Java lifecycle client
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: tests/interop/pom.xml
+      - name: Compile the client and collect its runtime dependencies
+        run: |
+          bundle="$RUNNER_TEMP/interop-client"
+          mvn --batch-mode --no-transfer-progress -f tests/interop/pom.xml \
+            "-Dinterop.build.directory=$RUNNER_TEMP/interop-build" -DincludeScope=runtime \
+            "-DoutputDirectory=$bundle/lib" compile \
+            org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies
+          jar --create --file "$bundle/harness.jar" -C "$RUNNER_TEMP/interop-build/classes" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: lifecycle-client-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/interop-client/
+          if-no-files-found: error
+          compression-level: 0
+
   lifecycle:
-    needs: archives
+    needs: [archives, harness]
     strategy:
       fail-fast: false
       matrix:
@@ -76,9 +108,18 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.harness.outputs.artifact_id }}
+          path: ${{ runner.temp }}/interop-client
+          digest-mismatch: error
       - name: Download and exercise both released commands
         env:
           USERSPACE: ${{ matrix.userspace }}
           TAG: ${{ needs.archives.outputs.tag }}
           MANIFEST_SHA256: ${{ needs.archives.outputs.manifest_sha256 }}
-        run: bash .github/ci/validate-preview-download.sh "$USERSPACE" "$TAG"
+          KAFKA_INTEROP_BUNDLE: ${{ runner.temp }}/interop-client
+          MAVEN_OPTS: -Dmaven.repo.local=${{ runner.temp }}/unused-maven-repository
+        run: |
+          bash .github/ci/validate-preview-download.sh "$USERSPACE" "$TAG"
+          test ! -e "$RUNNER_TEMP/unused-maven-repository"
