@@ -1,0 +1,196 @@
+name: December 13 Linux candidate packaging
+
+on:
+  push:
+    branches: [verify/packaging-20261213]
+    paths: ['.github/workflows/candidate-packaging-20261213.yml', '.github/ci/candidate-mirror-status.sh']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: candidate-packaging-20261213
+  cancel-in-progress: false
+
+env:
+  SOURCE_SHA: 219055bd13d3e54836c0b07c3a4e9697612914f3
+
+jobs:
+  package:
+    name: Package ${{ matrix.target }} on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, arch: x86_64, platform: linux/amd64, target: x86_64-unknown-linux-musl, machine: 'Advanced Micro Devices X86-64'}
+          - {runner: ubuntu-24.04-arm, arch: aarch64, platform: linux/arm64, target: aarch64-unknown-linux-musl, machine: AArch64}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: candidate
+          persist-credentials: false
+      - name: Build from the exact product commit with the release packager
+        working-directory: candidate
+        env:
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$(uname -m)" = "$ARCH"
+          tag="v$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "kafka-rust-core") | .version')"
+          mkdir -p ../dist
+          {
+            printf 'source_sha=%s\nsource_tree=%s\nrunner=%s\nrunner_arch=%s\ntarget=%s\nrelease_version=%s\n' \
+              "$SOURCE_SHA" "$(git rev-parse 'HEAD^{tree}')" "$RUNNER_LABEL" "$ARCH" "$TARGET" "$tag"
+            rustc -vV
+          } | tee "../dist/$TARGET.provenance"
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y musl-tools
+          rustup target add "$TARGET"
+          bash .github/ci/package-binaries.sh "$PWD" "$tag" "$TARGET" "$GITHUB_WORKSPACE/dist"
+      - name: Verify archive layout, license and static architecture, then exercise each userspace
+        env:
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.target }}
+          ELF_MACHINE: ${{ matrix.machine }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=("$PWD"/dist/*.tar.gz)
+          test "${#files[@]}" -eq 1
+          archive=${files[0]}
+          name=${archive##*/}
+          bundle=${name%.tar.gz}
+          test "$name" = "kbr-$(sed -n 's/^release_version=//p' "dist/$TARGET.provenance")-$TARGET.tar.gz"
+          scratch=$(mktemp -d)
+          diff -u <(printf '%s\n' "$bundle/" "$bundle/LICENSE" "$bundle/kafka-broker" "$bundle/kbr") \
+            <(tar -tzf "$archive" | LC_ALL=C sort)
+          tar -xzf "$archive" -C "$scratch"
+          cmp candidate/LICENSE "$scratch/$bundle/LICENSE"
+          for binary in kafka-broker kbr; do
+            elf=$(LC_ALL=C readelf -hW -lW -dW "$scratch/$bundle/$binary")
+            grep -E '^[[:space:]]*Class:[[:space:]]+ELF64$' <<< "$elf"
+            test "$(sed -n 's/^ *Machine: *//p' <<< "$elf")" = "$ELF_MACHINE"
+            grep -E '^[[:space:]]+LOAD[[:space:]]' <<< "$elf"
+            if grep -Eq '^[[:space:]]*INTERP[[:space:]]|\(NEEDED\)' <<< "$elf"; then exit 1; fi
+          done
+          cat candidate/LICENSE candidate/LICENSE > "$scratch/licenses"
+          for image in ubuntu:22.04 debian:12-slim registry.access.redhat.com/ubi9/ubi:latest; do
+            docker pull --platform "$PLATFORM" "$image"
+            name_key=${image//[^[:alnum:]]/_}
+            image_info=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}} {{join .RepoDigests " "}}' "$image")
+            [[ $image_info == "$PLATFORM "* ]]
+            {
+              printf 'image=%s %s\n' "$image" "$image_info"
+              docker run --rm --network none --user 10001:10001 --platform "$PLATFORM" \
+                --mount "type=bind,src=$scratch/$bundle,dst=/bundle,readonly" --entrypoint /bin/sh "$image" -ec '
+                  . /etc/os-release
+                  printf "os=%s version=%s kernel_arch=%s\n" "$ID" "$VERSION_ID" "$(uname -m)" >&2
+                  test "$(uname -m)" = "$1"
+                  case "$2:$ID:$VERSION_ID" in
+                    ubuntu:22.04:ubuntu:22.04|debian:12-slim:debian:12|*ubi9/ubi:latest:rhel:9|*ubi9/ubi:latest:rhel:9.*) ;;
+                    *) exit 1 ;;
+                  esac
+                  for binary in kafka-broker kbr; do
+                    "/bundle/$binary" --help >&2
+                    "/bundle/$binary" --license
+                  done
+                  status_help=$("/bundle/kafka-broker" mirror status --help)
+                  printf "%s\n" "$status_help" >&2
+                  test "$status_help" = "kafka-broker mirror [status] --source HOST:PORT --topic TOPIC"
+                ' userspace "$ARCH" "$image" > "$scratch/container-licenses" 2> "$scratch/help.log" || {
+                  cat "$scratch/help.log"
+                  exit 1
+                }
+              cat "$scratch/help.log"
+              cmp "$scratch/licenses" "$scratch/container-licenses"
+              printf "Both binary licenses match the source LICENSE\n"
+            } | tee "dist/$TARGET-$name_key.help.log"
+          done
+          cd dist
+          LC_ALL=C sha256sum -- "$bundle.tar.gz" > "$TARGET.sha256"
+          sha256sum --strict --check "$TARGET.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  assemble:
+    runs-on: ubuntu-24.04
+    needs: package
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: candidate-*-unknown-linux-musl
+          merge-multiple: true
+          path: dist
+      - name: Verify the exact Linux package set and SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          export LC_ALL=C
+          archives=(*.tar.gz)
+          test "${#archives[@]}" -eq 2
+          test -f aarch64-unknown-linux-musl.provenance
+          test -f x86_64-unknown-linux-musl.provenance
+          test "$(sed -n 's/^source_tree=//p' aarch64-unknown-linux-musl.provenance)" = \
+            "$(sed -n 's/^source_tree=//p' x86_64-unknown-linux-musl.provenance)"
+          tag=$(sed -n 's/^release_version=//p' aarch64-unknown-linux-musl.provenance)
+          for target in aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+            grep -Fxq "source_sha=$SOURCE_SHA" "$target.provenance"
+            grep -Fxq "release_version=$tag" "$target.provenance"
+            test -s "kbr-$tag-$target.tar.gz"
+            sha256sum --strict --check "$target.sha256"
+          done
+          sha256sum -- "${archives[@]}" | tee SHA256SUMS
+          sha256sum --strict --check SHA256SUMS
+          printf '%s\n' "$SOURCE_SHA" > SOURCE_SHA
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-candidate-219055b
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  mirror-status:
+    name: Stock Kafka read-only status in Debian 12 ARM64
+    runs-on: ubuntu-24.04-arm
+    needs: assemble
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-candidate-219055b
+          path: dist
+      - name: Exercise the assembled broker with a read-only login and no Blob configuration
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(cat dist/SOURCE_SHA)" = "$SOURCE_SHA"
+          (cd dist && sha256sum --strict --check SHA256SUMS)
+          bash .github/ci/candidate-mirror-status.sh "$PWD/candidate" "$PWD/dist" "$PWD/status-evidence"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-mirror-status-debian12-arm64
+          path: status-evidence/*
+          if-no-files-found: error
+          retention-days: 14
