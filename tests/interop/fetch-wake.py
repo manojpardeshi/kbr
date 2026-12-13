@@ -189,16 +189,21 @@ def packed_reads(reader, writer, comparison_reader=None):
     def read_all(endpoint, source, expected_digest=None):
         begin = os.path.getsize(trace) if trace else None
         before = time.monotonic()
-        error, start, end, records = fetch(endpoint, topic)
+        offset = 0
+        checksum = hashlib.sha256()
+        while offset < total:
+            error, start, end, records = fetch(endpoint, topic, offset=offset)
+            assert (error, start, end) == (0, 0, total) and records
+            pos = 0
+            while pos < len(records):
+                base, length = struct.unpack_from(">qi", records, pos)
+                assert base == offset and length >= 49
+                pos += 12 + length
+                offset += 1
+            assert pos == len(records) and offset <= total
+            checksum.update(records)
         elapsed_ms = 1000 * (time.monotonic() - before)
-        assert (error, start, end) == (0, 0, total)
-        pos = 0
-        for offset in range(total):
-            base, length = struct.unpack_from(">qi", records, pos)
-            assert base == offset and length >= 49
-            pos += 12 + length
-        assert pos == len(records)
-        digest = hashlib.sha256(records).digest()
+        digest = checksum.digest()
         if expected_digest is not None:
             assert digest == expected_digest, f"record bytes differ on {source}"
         print(f"fetch={source} fetch_ms={elapsed_ms:.2f}", flush=True)

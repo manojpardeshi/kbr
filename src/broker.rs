@@ -20,6 +20,16 @@ pub struct Topic {
     pub partitions: i32,
 }
 
+#[derive(Debug)]
+pub(crate) struct PartitionFetch {
+    pub start: i64,
+    pub end: i64,
+    pub records: Vec<u8>,
+    /// The partition exhausted its response budget. A long poll should return
+    /// this prefix so the consumer can advance its cursor.
+    pub at_limit: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     version: u8,
@@ -391,19 +401,30 @@ impl Broker {
         p: i32,
         offset: i64,
         max_bytes: usize,
-    ) -> Result<(i64, i64, Vec<u8>), i16> {
+    ) -> Result<PartitionFetch, i16> {
         match &self.mode {
-            Mode::Single(s) => s
-                .fetch(name, p, offset, max_bytes)
-                .map(|(end, data)| (0, end, data)),
+            Mode::Single(s) => {
+                s.fetch(name, p, offset, max_bytes)
+                    .map(|(end, records)| PartitionFetch {
+                        start: 0,
+                        end,
+                        records,
+                        at_limit: false,
+                    })
+            }
             Mode::Diskless(s) => {
                 let key = (name.to_owned(), p);
                 match self.wake.empty_head(&key, offset) {
-                    Ok((start, end)) => Ok((start, end, Vec::new())),
+                    Ok((start, end)) => Ok(PartitionFetch {
+                        start,
+                        end,
+                        records: Vec::new(),
+                        at_limit: false,
+                    }),
                     Err(generation) => {
-                        let (start, end, records) = s.fetch(name, p, offset, max_bytes)?;
-                        self.wake.remember(key, generation, start, end);
-                        Ok((start, end, records))
+                        let page = s.fetch(name, p, offset, max_bytes)?;
+                        self.wake.remember(key, generation, page.start, page.end);
+                        Ok(page)
                     }
                 }
             }
