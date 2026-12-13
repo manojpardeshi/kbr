@@ -1,5 +1,6 @@
 //! Follow one upstream Kafka topic into the diskless root, preserving source offsets.
 mod source;
+mod status;
 
 use self::source::Source;
 use crate::diskless::{Diskless, MAX_BATCHES, MirrorWriter, OBJECT_TARGET_BYTES, pack_linger};
@@ -11,9 +12,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-pub(crate) const USAGE: &str = "kafka-broker mirror --source HOST:PORT --topic TOPIC";
+pub(crate) const USAGE: &str = "kafka-broker mirror [status] --source HOST:PORT --topic TOPIC";
 
-pub(crate) fn run(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+pub(crate) fn run(args: impl Iterator<Item = String>) -> io::Result<()> {
+    let mut args = args.peekable();
+    let status_only = args.next_if(|argument| argument == "status").is_some();
     let (mut bootstrap, mut topic) = (None, None);
     while let Some(flag) = args.next() {
         let dest = match flag.as_str() {
@@ -36,7 +39,11 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> io::Result<()> {
     let (Some(bootstrap), Some(topic)) = (bootstrap, topic) else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
     };
-    follow(&bootstrap, &topic)
+    if status_only {
+        status::run(&bootstrap, &topic)
+    } else {
+        follow(&bootstrap, &topic)
+    }
 }
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
