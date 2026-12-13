@@ -12,6 +12,10 @@ on:
         type: number
         required: true
         default: 10
+      seed_pairs:
+        description: Number of separately stored record pairs to preseed
+        type: number
+        default: 0
 
 permissions:
   contents: read
@@ -29,10 +33,12 @@ jobs:
         env:
           DURATION: ${{ inputs.duration_seconds }}
           INTERVAL: ${{ inputs.cycle_seconds }}
+          SEED: ${{ inputs.seed_pairs || 0 }}
         run: |
           set -euo pipefail
           [[ "$DURATION" =~ ^[1-9][0-9]*$ && "$INTERVAL" =~ ^[1-9][0-9]*$ ]]
           (( 10 <= INTERVAL && INTERVAL <= DURATION && DURATION <= 14400 ))
+          [[ "$SEED" =~ ^[0-9]+$ ]] && (( SEED <= 15000 ))
           out="$RUNNER_TEMP/rehearsal"
           install -d -m 0777 "$out"
           compose() { docker compose -f compose.yaml -f compose.mirror.yaml "$@"; }
@@ -41,19 +47,15 @@ jobs:
           compose run --rm -T --no-deps --entrypoint python3 \
             -v "$PWD/tests/interop/mirror-rehearsal.py:/opt/interop/mirror-rehearsal.py:ro" \
             -v "$out:/evidence" demo -u /opt/interop/mirror-rehearsal.py \
-            --source kafka-source:9092 --duration-seconds "$DURATION" --cycle-seconds "$INTERVAL" --output /evidence \
+            --source kafka-source:9092 --duration-seconds "$DURATION" --cycle-seconds "$INTERVAL" --seed-pairs "$SEED" --output /evidence \
             2>&1 | tee "$RUNNER_TEMP/rehearsal.log"
       - name: Preserve the Blob trace for independent verification
         if: always()
         shell: bash
         run: |
           set -euo pipefail
-          docker compose -f compose.yaml -f compose.mirror.yaml exec -T azurite cat /trace/access.log \
+          timeout --kill-after=10s 90s docker compose -f compose.yaml -f compose.mirror.yaml exec -T azurite cat /trace/access.log \
             | gzip -c > "$RUNNER_TEMP/azurite-mirror.log.gz"
-      - name: Shut down temporary services
-        if: always()
-        shell: bash
-        run: docker compose -f compose.yaml -f compose.mirror.yaml down -v
       - name: Preserve observations
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -64,3 +66,8 @@ jobs:
             ${{ runner.temp }}/rehearsal/*.jsonl
             ${{ runner.temp }}/rehearsal.log
             ${{ runner.temp }}/azurite-mirror.log.gz
+      - name: Shut down temporary services
+        if: always()
+        timeout-minutes: 2
+        shell: bash
+        run: timeout --kill-after=10s 90s docker compose -f compose.yaml -f compose.mirror.yaml down -v --timeout 5

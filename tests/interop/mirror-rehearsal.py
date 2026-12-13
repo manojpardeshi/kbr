@@ -94,18 +94,29 @@ def catch_up(consumer, topic, positions, end, epoch, label, budget=TIMEOUT):
         poll_one(consumer, topic, positions, epoch, label, 0.25)
 
 
-def verify_samples(address, topic, offsets, epoch, label):
+def verify_samples(address, topic, offsets, epoch, label, trace, observations):
     # Assign one partition at a time: a prefetched second record from the
     # faster partition must not count as a requested sample on the slower one.
     with reader(address, topic, [0, 0]) as consumer:
         for offset in offsets:
             for p in PARTITIONS:
+                began = time.monotonic()
+                trace_start = trace.stat().st_size
                 consumer.assign([kafka.TopicPartition(topic, p, offset)])
                 positions = [offset, offset]
-                deadline = time.monotonic() + TIMEOUT
-                while positions[p] == offset:
-                    require(time.monotonic() < deadline, f"missing sample at {topic}[{p}] offset {offset}")
-                    poll_one(consumer, topic, positions, epoch, label, 0.25)
+                deadline = began + TIMEOUT
+                try:
+                    while positions[p] == offset:
+                        require(time.monotonic() < deadline, f"missing sample at {topic}[{p}] offset {offset}")
+                        poll_one(consumer, topic, positions, epoch, label, 0.25)
+                finally:
+                    trace_end = trace.stat().st_size
+                    with trace.open('rb') as log:
+                        log.seek(trace_start)
+                        gets = log.read(trace_end - trace_start).count(b'"GET ')
+                    observations.append(dict(partition=p, offset=offset, label=label,
+                                             elapsed_ms=round((time.monotonic()-began)*1000, 1),
+                                             verified=positions[p] > offset, observed_blob_gets=gets))
 
 
 def emit(stream, event):
@@ -125,7 +136,7 @@ def run(args, seeder, mirror, work, events, summary):
     allow_mirror_reads(admin, topic, mirror)
     check_rejects_write(args.source, topic, kafka.KafkaError.TOPIC_AUTHORIZATION_FAILED, auth=mirror)
     require(bounds(args.source, topic, auth=seeder) == [(0, 0), (0, 0)], "source ACL control wrote a record")
-    epoch = int(time.time() * 1000)
+    epoch = int(time.time() * 1000) - 1000 * args.seed_pairs
     catalog = Catalog(topic)
     binary, kbr = (args.bin_dir / n for n in ("kafka-broker", "kbr"))
     root_addr = available_endpoint()
@@ -161,6 +172,32 @@ def run(args, seeder, mirror, work, events, summary):
 
         positions = [0, 0]
         end = 0
+        if args.seed_pairs:
+            # Acknowledgment alone would allow many source Fetches to pack into
+            # one object. The root must return both records before we write the
+            # next pair. The final SQL witness checks actual object cardinality.
+            seed_began = time.monotonic()
+            with reader(root_addr, topic, positions) as seed_reader:
+                while end < args.seed_pairs:
+                    require(time.monotonic() - seed_began < 2700, "seed exceeded 45-minute deadline")
+                    write_pair(writer, topic, end, "upstream", epoch)
+                    end += 1
+                    summary["acknowledged_source"] += 2
+                    catch_up(seed_reader, topic, positions, end, epoch, "upstream")
+                    summary["verified_root"] = sum(positions)
+                    if end % 1000 == 0:
+                        print(f"SEED pairs={end} elapsed_seconds={time.monotonic()-seed_began:.1f}", flush=True)
+            counts = catalog.query("""
+                SELECT p.partition_index, count(*), count(DISTINCT b.object_key), sum(b.record_count)
+                  FROM kafka_diskless.batches b JOIN kafka_diskless.root_partitions p ON p.id=b.partition_id
+                  JOIN kafka_diskless.topics t ON t.id=p.topic_id WHERE t.name=:'topic'
+                 GROUP BY p.partition_index ORDER BY p.partition_index;
+            """)
+            observed = [list(map(int, line.split('|'))) for line in counts.splitlines()]
+            require(observed == [[p,end,end,end] for p in PARTITIONS], f"unexpected seed shape {observed}")
+            summary["seed_fixture"] = dict(pairs=end, seconds=round(time.monotonic()-seed_began, 3),
+                                           partition_batch_object_record_counts=observed)
+            print("SEED_CONFIRMED " + json.dumps(summary['seed_fixture'], sort_keys=True), flush=True)
         started = time.monotonic()
         finish = started + args.duration_seconds
         cycle = 0
@@ -219,11 +256,13 @@ def run(args, seeder, mirror, work, events, summary):
             try:
                 require(bounds(child_addr, topic) == heads(cut), "fork advanced with the source")
                 samples = sorted({0, cut // 2, cut - 1})
-                verify_samples(child_addr, topic, samples, epoch, "upstream")
+                observations = []
+                summary['last_cycle_samples'] = observations
+                verify_samples(child_addr, topic, samples, epoch, "upstream", trace, observations)
                 branch_writer = producer(child_addr)
                 write_pair(branch_writer, topic, cut, "branch", epoch)
                 del branch_writer
-                verify_samples(child_addr, topic, [cut], epoch, "branch")
+                verify_samples(child_addr, topic, [cut], epoch, "branch", trace, observations)
                 require(bounds(child_addr, topic) == heads(end), "child write advanced an unexpected offset")
             finally:
                 stop(child)
@@ -236,6 +275,7 @@ def run(args, seeder, mirror, work, events, summary):
                           "elapsed_seconds": round(time.monotonic() - started, 3), "fork_ends": [cut, cut],
                           "root_verified_ends": positions.copy(), "branch_verified_at": [cut, cut],
                           "inherited_offsets_sampled_per_partition": samples, "steady_reads": steady_reads,
+                          "sample_reads": observations,
                           "trace_start": window_start, "trace_end": window_end, "blob_requests_during_fork": 0,
                           "mirror_restart_verified": True})
 
@@ -256,11 +296,14 @@ def main():
     parser.add_argument("--source", required=True)
     parser.add_argument("--duration-seconds", type=int, required=True)
     parser.add_argument("--cycle-seconds", type=int, default=300)
+    parser.add_argument("--seed-pairs", type=int, default=0, help="preseed this many acknowledged, separately stored pairs")
     parser.add_argument("--bin-dir", type=Path, default=Path("/usr/local/bin"))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if not 5 <= args.cycle_seconds <= args.duration_seconds <= 86400:
         parser.error("require 5 <= cycle seconds <= duration seconds <= 86400")
+    if not 0 <= args.seed_pairs <= 15000:
+        parser.error("seed pairs must be between 0 and 15000")
     seeder = source_auth(parser, SEEDER_USERNAME, SEEDER_PASSWORD)
     mirror = source_auth(parser, MIRROR_USERNAME, MIRROR_PASSWORD)
     if not seeder or not mirror or seeder["sasl.username"] == mirror["sasl.username"]:
