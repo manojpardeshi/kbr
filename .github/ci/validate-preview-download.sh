@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on a native Linux Docker host with Maven and Java 21.
+# Run on a native Linux Docker host with Java 21. Supply KAFKA_INTEROP_BUNDLE or install Maven.
 set -euo pipefail
 if (( $# != 2 )); then
   echo "Usage: $0 debian12|ubi9|ubuntu2204 RELEASE_TAG" >&2
