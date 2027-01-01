@@ -133,6 +133,25 @@ Clients can consume the mirrored root and write to its children. A current-head 
 
 The worker supports a fixed partition set, `cleanup.policy=delete` and contiguous, nontransactional magic-2 batches. Header keys must be valid UTF-8. Header values can contain arbitrary bytes. A changed source topic ID, detected history divergence, authentication or authorization failure, or an unsupported batch stops the worker. History below the source log start is unavailable for divergence checks. A partition-count change or permanent loss of unread history requires a fresh catalog. Test managed Kafka services separately before relying on them.
 
+#### Measure mirror lag
+
+Run the following once to sample every partition of an existing mirrored topic. Use the same upstream security settings as the worker. The status command can run while the worker is stopped.
+
+```sh
+kafka-broker mirror status --source "$APACHE_BOOTSTRAP" --topic orders
+```
+
+The JSON report includes the source cluster and topic IDs and the UTC start and end of the sample. For each partition, `source_start` is Kafka’s earliest readable offset, `source_end` is its exclusive end, and `mirror_next` is the next offset durably recorded in PostgreSQL. The command samples the earliest offsets first, reads all catalog heads in one snapshot, then samples the source ends. Producers can advance during this interval.
+
+| State | Meaning | `lag_offsets` |
+|---|---|---|
+| `caught_up` | The two ends matched when sampled. A stopped worker can also be caught up. | 0 |
+| `behind` | Kafka has offsets awaiting publication in the mirror. | `source_end - mirror_next` |
+| `retention_gap` | Kafka has already deleted offsets the mirror needs. | `null` |
+| `source_truncated` | The recorded mirror head exceeds the current source end. | `null` |
+
+A complete report exits successfully, including when it reports a gap. Check the per-partition states when monitoring. A changed source identity or a failed sample exits with an error. The command uses the Kafka and PostgreSQL connections only. The PostgreSQL login needs database `CONNECT`, schema `USAGE`, and `SELECT` on `kafka_diskless.topics` and `kafka_diskless.root_partitions`.
+
 #### Run the mirror under systemd
 
 For a worker installed at `/usr/local/bin/kafka-broker`, use a service such as the following. Put the source address (`APACHE_BOOTSTRAP`), catalog and Blob settings, and any source credentials in a protected `/etc/kbr/mirror.env` file. Use a service account that can run the binary.

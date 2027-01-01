@@ -1,10 +1,13 @@
 """Stock Kafka SASL_SSL mirror interoperability on bootstrap and advertised leader connections."""
+from datetime import datetime
+import json
 import os
 from pathlib import Path
 import signal
 import subprocess
 import tempfile
 import time
+from urllib.parse import urlsplit
 import uuid
 
 from confluent_kafka import KafkaError
@@ -18,6 +21,37 @@ from mirror import (
 BIN_DIR = Path("/usr/local/bin")
 SOURCE = "kafka-source:9092"
 BOOTSTRAP = "kafka-bootstrap:9094"
+
+
+def status_reader(catalog, env):
+    # This login can inspect durable offsets while a worker owns the ingestion lock.
+    role = "status_" + uuid.uuid4().hex
+    password = uuid.uuid4().hex
+    catalog.query(f"""
+        CREATE ROLE {role} LOGIN PASSWORD '{password}';
+        GRANT USAGE ON SCHEMA kafka_diskless TO {role};
+        GRANT SELECT ON kafka_diskless.topics, kafka_diskless.root_partitions TO {role};
+    """)
+    url = urlsplit(env["KAFKA_POSTGRES_URL"])
+    host = url.netloc.rsplit("@", 1)[-1]
+    catalog_url = url._replace(netloc=f"{role}:{password}@{host}").geturl()
+    return {**{key: value for key, value in env.items() if not key.startswith("KAFKA_AZURE_")},
+            "KAFKA_POSTGRES_URL": catalog_url}
+
+
+def check_status(command, env, topic, expected):
+    result = subprocess.run([*command[:2], "status", *command[2:]], env=env,
+                            check=True, text=True, capture_output=True, timeout=TIMEOUT)
+    sample = json.loads(result.stdout)
+    assert sample["topic"] == topic and sample["source_cluster_id"]
+    assert uuid.UUID(sample["source_topic_id"]).int != 0
+    start, end = [datetime.fromisoformat(sample[field].replace("Z", "+00:00"))
+                  for field in ("sample_started_at", "sample_completed_at")]
+    assert start.utcoffset().total_seconds() == end.utcoffset().total_seconds() == 0 and start <= end
+    fields = ("partition", "source_start", "source_end", "mirror_next", "lag_offsets", "state")
+    rows = [tuple(row[key] for key in fields) for row in sample["partitions"]]
+    assert rows == expected, rows
+    return sample["source_cluster_id"], sample["source_topic_id"]
 
 
 def prove_mirror(work, address, topic, mechanism, seeder, env):
@@ -61,10 +95,21 @@ def prove_mirror(work, address, topic, mechanism, seeder, env):
         assert catalog.heads() == prefix_bounds
         assert catalog.manifests().splitlines() == prefix_manifests
 
+        reader = status_reader(catalog, env)
+        source_identity = check_status(command, reader, topic, [
+            (0, 0, fork_offset, prefix_end, fork_offset - prefix_end, "behind"),
+            (1, 0, 0, 0, 0, "caught_up"),
+        ])
+
         resumed = launch(command, work, f"{mechanism}-resumed", env)
         processes.append(resumed)
         wait_heads(catalog, resumed, fork_bounds)
         assert read(address, topic, fork_bounds) == inherited
+        assert source_identity == check_status(command, reader, topic, [
+            (0, 0, fork_offset, fork_offset, 0, "caught_up"), (1, 0, 0, 0, 0, "caught_up"),
+        ])
+        print(f"PASS TLS {mechanism}: read-only mirror status measured lag 3 with the worker stopped "
+              "and lag 0 after catch-up", flush=True)
         resumed_manifests = catalog.manifests().splitlines()
         assert resumed_manifests[:len(prefix_manifests)] == prefix_manifests
         print(f"PASS TLS {mechanism}: recovered offsets 0 through {fork_offset - 1} after SIGKILL "
