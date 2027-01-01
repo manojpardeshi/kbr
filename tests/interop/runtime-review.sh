@@ -69,4 +69,7 @@ for address in [root,child]:
 assert all(groups) and groups[0] != groups[1]
 PY
 "$python" "$here/fetch-wake.py" "$reader" "$writer" --reader-application "$reader_application" --kbr "$bin/kbr" --delete-branch "$child" "$topic" "$branch"
+if [[ ${KAFKA_AZURE_USE_EMULATOR:-} == true && -n ${KAFKA_BRANCH_AZURITE_LOG:-} ]]; then
+  "$python" "$here/branch-cache.py" --root "$writer" --bin-dir "$bin"
+fi
 echo "PASS authenticated administration and multi-branch listeners"
