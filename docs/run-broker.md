@@ -129,7 +129,13 @@ The worker groups Fetch requests by leader and long-polls up to 500 ms with a on
 
 One worker can own a topic in a destination catalog. A second worker for that topic exits with a lock diagnostic. Different topics can run concurrently. The worker refreshes metadata and retries transient connection, leader and storage failures with backoff. It observes Kafka throttle delays. After a process restart or a lost commit response it reads the committed heads before resuming.
 
-Clients can consume the mirrored root and write to its children. A current-head fork captures the last locally published offset in each partition. Historical forks use PostgreSQL publication time. Source offsets and producer timestamps survive ingestion.
+Clients can consume the mirrored root and write to its children. A current-head fork captures the last locally published offset in each partition. For a historical fork, pass an RFC3339 time with its timezone:
+
+```sh
+kbr branch create replay --from prod --topic orders --topic payments --at '2026-12-13T09:00:00Z'
+```
+
+The cutoff uses the time each batch became visible in Kbr's PostgreSQL catalog. A record can already be readable in Apache Kafka and carry a producer timestamp before the cutoff, yet arrive too late to appear in the branch. Every selected partition uses that same cutoff. A partition with no published batch by that time stays empty if it already existed in the mirror catalog. The parent continues following Kafka, and the child can write at its own next offset.
 
 The worker supports a fixed partition set, `cleanup.policy=delete` and contiguous, nontransactional magic-2 batches. Header keys must be valid UTF-8. Header values can contain arbitrary bytes. A changed source topic ID, detected history divergence, authentication or authorization failure, or an unsupported batch stops the worker. History below the source log start is unavailable for divergence checks. A partition-count change or permanent loss of unread history requires a fresh catalog. Test managed Kafka services separately before relying on them.
 
