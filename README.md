@@ -15,7 +15,7 @@ This preview branches topics written to Kbr, a single Rust broker with plaintext
 - **Give each pull request its own copy** of the event stream.
 - **Go back to just before a bad deploy** with `--at` and replay from there.
 
-Creating a branch writes partition metadata and reuses the existing record batches. The fork transfers zero payload bytes.
+Creating a branch writes partition metadata and reuses the existing record batches. The fork transfers zero payload bytes. [Fork timings by payload size and partition count](docs/benchmarks/2026-12-12-fork-scaling/README.md)
 
 ## How it works
 

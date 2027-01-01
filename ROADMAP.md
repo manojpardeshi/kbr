@@ -66,7 +66,7 @@ After the first mirror demo, extend coverage to two independent children of a mi
 
 ## Launch evidence
 
-A follow-up fork benchmark will vary two inputs independently, retained payload bytes at fixed partition count, and partition count at fixed payload size. Publish p50/p99, object request counts, metadata writes, hardware, backend and dataset generation. Include mirror bootstrap time and ongoing storage cost separately. Fork metadata can scale with partition count even when no payload bytes move. Use a size or latency in a Show HN title only after the public benchmark reproduces it. Pair the demo with a technical write-up on the offset boundary and object-store trace.
+A local Azurite benchmark measured 100 forks per case, varying retained payload from 1 MiB to 1 GiB at one partition and partition count from one to 32 at 64 MiB. All 500 forks issued zero Blob requests. [Timings, catalog row counts, raw trace and reproduction](docs/benchmarks/2026-12-12-fork-scaling/README.md) Include mirror bootstrap time and ongoing storage cost separately. Fork metadata can scale with partition count even when no payload bytes move. Use a size or latency in a Show HN title only after the public benchmark reproduces it. Pair the demo with a technical write-up on the offset boundary and object-store trace.
 
 ## v0.4.0 and beyond
 
