@@ -43,6 +43,13 @@ pub struct Stored {
     pub size: i32,
 }
 
+pub(super) struct ManifestPage {
+    pub start: i64,
+    pub end: i64,
+    pub batches: Vec<Stored>,
+    pub at_limit: bool,
+}
+
 pub(super) struct TimestampCandidate {
     pub stored: Stored,
     pub count: i32,
@@ -566,16 +573,16 @@ impl Catalog {
         max_bytes: usize,
     ) -> Result<(i64, Vec<Stored>), i16> {
         self.visible_refs(name, partition, from, max_bytes)
-            .map(|(_, end, refs)| (end, refs))
+            .map(|page| (page.end, page.batches))
     }
 
-    pub fn visible_refs(
+    pub(super) fn visible_refs(
         &self,
         name: &str,
         partition: i32,
         from: i64,
         max_bytes: usize,
-    ) -> Result<(i64, i64, Vec<Stored>), i16> {
+    ) -> Result<ManifestPage, i16> {
         let _timer = kafka_rust_core::metrics::Operation::PgFetchRefs.start();
         let mut client = self.connection()?;
         let head = self.head(&mut *client, name, partition, false)?;
@@ -583,9 +590,14 @@ impl Catalog {
         if !(head.start..=end).contains(&from) {
             return Err(ResponseError::OffsetOutOfRange.code());
         }
-        let mut result = Vec::new();
+        let mut page = ManifestPage {
+            start: head.start,
+            end,
+            batches: Vec::new(),
+            at_limit: false,
+        };
         if from == end || max_bytes == 0 {
-            return Ok((head.start, end, result));
+            return Ok(page);
         }
         // References never change. Pin the visible end before paging to exclude later commits.
         let (table, source, _) = head.source_at(from);
@@ -601,16 +613,17 @@ impl Catalog {
             .ok_or(STORAGE_ERROR)?
             .get(0);
         let mut remaining = max_bytes;
-        while base < end && remaining > 0 {
+        while base < end && remaining > 0 && page.batches.len() < super::MAX_FETCH_BATCHES {
+            let rows_to_read = (super::MAX_FETCH_BATCHES - page.batches.len()).min(64) as i64;
             let (table, source, limit) = head.source_at(base);
             let rows = client
                 .query(
                     &format!(
                         "SELECT base_offset, record_count, object_key, digest, size_bytes, object_offset
                          FROM {table} WHERE partition_id = $1 AND base_offset >= $2
-                         AND base_offset < $3 ORDER BY base_offset LIMIT 64"
+                         AND base_offset < $3 ORDER BY base_offset LIMIT $4"
                     ),
-                    &[&source, &base, &limit],
+                    &[&source, &base, &limit, &rows_to_read],
                 )
                 .map_err(storage_error)?;
             if rows.is_empty() {
@@ -621,10 +634,11 @@ impl Catalog {
                 if row.get::<_, i64>(0) != base {
                     return Err(STORAGE_ERROR);
                 }
-                if !result.is_empty() && size as usize > remaining {
-                    return Ok((head.start, end, result));
+                if !page.batches.is_empty() && size as usize > remaining {
+                    page.at_limit = true;
+                    return Ok(page);
                 }
-                result.push(Stored {
+                page.batches.push(Stored {
                     base,
                     key: row.get(2),
                     object_offset: row.get(5),
@@ -641,7 +655,8 @@ impl Catalog {
                     .ok_or(STORAGE_ERROR)?;
             }
         }
-        Ok((head.start, end, result))
+        page.at_limit = base < end;
+        Ok(page)
     }
 }
 
@@ -733,6 +748,62 @@ mod tests {
         assert_eq!(candidate(&child, 0, 50).unwrap().stored.base, 6);
         assert_eq!(candidate(&root, 0, 50).unwrap().stored.base, 6);
         assert!(candidate(&child, 0, 61).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires disposable PostgreSQL"]
+    fn fetch_manifest_limit_spans_the_parent_prefix_and_branch_suffix() {
+        let url = std::env::var("KAFKA_DISKLESS_TEST_DATABASE_URL").unwrap();
+        let store = "catalog-integration-test";
+        let root = Catalog::open(&url, store).unwrap();
+        let name = Uuid::new_v4().to_string();
+        root.create(&name, 1, false).unwrap();
+        let publish = |catalog: &Catalog, batches: usize, digest| {
+            let mut item = batch(-1, -1, 2, digest);
+            item.epoch = -1;
+            let requests = vec![(name.as_str(), 0, &item); batches];
+            assert!(
+                catalog
+                    .publish_group(&requests)
+                    .unwrap()
+                    .iter()
+                    .all(Result::is_ok)
+            );
+        };
+        // The first page crosses the fork and spans multiple SQL queries on each side.
+        let prefix = 71;
+        publish(&root, prefix, 1);
+        let branch = Uuid::new_v4().to_string();
+        create_branch(&url, &branch, ROOT, &name).unwrap();
+        let child = Catalog::open_branch(&url, store, &branch).unwrap();
+        let cap = super::super::MAX_FETCH_BATCHES;
+        let total = cap + 5;
+        publish(&root, 1, 2);
+        publish(&child, total - prefix, 3);
+        let page = child.visible_refs(&name, 0, 1, usize::MAX).unwrap();
+        assert_eq!((page.start, page.end), (0, 2 * total as i64));
+        assert_eq!(page.batches.len(), cap);
+        assert!(page.at_limit);
+        for (i, item) in page.batches.iter().enumerate() {
+            assert_eq!(item.base, 2 * i as i64);
+            assert_eq!(item.digest[0], if i < prefix { 1 } else { 3 });
+        }
+        let rest = child
+            .visible_refs(&name, 0, 2 * cap as i64, usize::MAX)
+            .unwrap();
+        assert_eq!(rest.batches.len(), total - cap);
+        assert_eq!(rest.batches[0].base, 2 * cap as i64);
+        assert_eq!(rest.end, page.end);
+        assert!(!rest.at_limit);
+        let exact = child
+            .visible_refs(&name, 0, 2 * (total - cap) as i64, usize::MAX)
+            .unwrap();
+        assert_eq!(exact.batches.len(), cap);
+        assert!(!exact.at_limit);
+        let oversized = child.visible_refs(&name, 0, 1, 1).unwrap();
+        assert_eq!(oversized.batches.len(), 1);
+        assert_eq!(oversized.batches[0].base, 0);
+        assert!(oversized.at_limit);
     }
 
     #[test]

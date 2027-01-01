@@ -44,7 +44,7 @@ fn packed_ranges_remain_reachable_through_retention_delete_and_gc() {
             .db
             .visible_refs(&topic, p, 0, 1024)
             .unwrap()
-            .2
+            .batches
             .pop()
             .unwrap()
     };
@@ -57,7 +57,7 @@ fn packed_ranges_remain_reachable_through_retention_delete_and_gc() {
     );
     let provider = Blob::open().unwrap();
     assert_eq!(provider.get(&left.key).unwrap(), [&a[..], &b[..]].concat());
-    assert_eq!(root.fetch(&topic, 1, 0, 1024).unwrap().2, &b[..]);
+    assert_eq!(root.fetch(&topic, 1, 0, 1024).unwrap().records, &b[..]);
 
     let child_name = Uuid::new_v4().to_string();
     let sibling_name = Uuid::new_v4().to_string();
@@ -83,7 +83,7 @@ fn packed_ranges_remain_reachable_through_retention_delete_and_gc() {
         .db
         .visible_refs(&topic, 0, 1, 1024)
         .unwrap()
-        .2
+        .batches
         .pop()
         .unwrap()
         .key;
@@ -95,7 +95,7 @@ fn packed_ranges_remain_reachable_through_retention_delete_and_gc() {
     let recent = fork(&recent_name);
     assert_eq!(recent.db.start_offset(&topic, 0), Ok(1));
     assert_eq!(recent.fetch(&topic, 0, 0, 1024).unwrap_err(), 1);
-    assert_eq!(child.fetch(&topic, 1, 0, 1024).unwrap().2, &b[..]);
+    assert_eq!(child.fetch(&topic, 1, 0, 1024).unwrap().records, &b[..]);
     // Both old sequence receipts survive root retention and GC collects the redundant PUT.
     assert_eq!(
         root.submit(vec![(topic.clone(), 0, a.clone())])
@@ -119,7 +119,7 @@ fn packed_ranges_remain_reachable_through_retention_delete_and_gc() {
     assert!(child.init_producer().is_err());
     assert!(child.fetch(&topic, 1, 0, 1024).is_err());
     assert!(replaced.topics().is_ok());
-    assert_eq!(sibling.fetch(&topic, 0, 0, 1024).unwrap().2, &a[..]);
+    assert_eq!(sibling.fetch(&topic, 0, 0, 1024).unwrap().records, &a[..]);
     assert_eq!(
         retain_partition(&url, &sibling_name, &topic, 0, 1).unwrap(),
         1
@@ -357,8 +357,8 @@ fn mirror_packs_publish_exact_offsets_and_fence_conflicting_retries() {
         (0, 54, b.clone()),
     ];
     worker.append(source, &first).unwrap();
-    let refs = root.db.visible_refs(&name, 0, 53, 4096).unwrap().2;
-    let second_partition = root.db.visible_refs(&name, 1, 21, 4096).unwrap().2;
+    let refs = root.db.visible_refs(&name, 0, 53, 4096).unwrap().batches;
+    let second_partition = root.db.visible_refs(&name, 1, 21, 4096).unwrap().batches;
     assert_eq!(refs[0].key, second_partition[0].key);
     assert_eq!(second_partition[0].object_offset, a.len() as i64);
     assert_eq!(refs[0].key, refs[1].key);
@@ -400,7 +400,7 @@ fn mirror_packs_publish_exact_offsets_and_fence_conflicting_retries() {
     drop(worker);
     let mut worker = root.mirror_writer(&name).unwrap();
     worker.append(source, &overlap).unwrap();
-    let stored = root.db.visible_refs(&name, 0, 55, 4096).unwrap().2;
+    let stored = root.db.visible_refs(&name, 0, 55, 4096).unwrap().batches;
     assert_eq!(stored[0].object_offset, b.len() as i64);
     assert_eq!(stored[0].digest, <[u8; 32]>::from(Sha256::digest(&c)));
     assert_eq!(
@@ -537,4 +537,35 @@ fn adjacent_cold_batches_share_a_get_and_validate_individual_digests() {
             .kind(),
         io::ErrorKind::InvalidData
     );
+}
+
+#[test]
+fn one_partition_response_bounds_ranges_and_keeps_whole_packed_batches() {
+    // Two contiguous batches per object. A cold plan coalesces them and a
+    // warm plan uses individual cache hits; both are bounded and ordered.
+    let batches: Vec<_> = (0..(MAX_FETCH_RANGES * 2 + 3))
+        .map(|i| Stored {
+            base: i as i64,
+            key: (i / 2).to_string(),
+            object_offset: (i % 2) as i64 * 61,
+            digest: [0; 32],
+            size: 61,
+        })
+        .collect();
+    for cached in [false, true] {
+        let plan = batch_ranges(&batches, |_, _, _| cached).unwrap();
+        assert_eq!(plan.len(), MAX_FETCH_RANGES);
+        let count = plan.iter().map(|r| r.batches.len()).sum::<usize>();
+        assert_eq!(
+            count,
+            if cached {
+                MAX_FETCH_RANGES
+            } else {
+                2 * MAX_FETCH_RANGES
+            }
+        );
+        assert_eq!(plan[0].batches[0].base, 0);
+        let next = batch_ranges(&batches[count..], |_, _, _| cached).unwrap();
+        assert_eq!(next[0].batches[0].base, count as i64);
+    }
 }
