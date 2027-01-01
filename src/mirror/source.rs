@@ -19,6 +19,7 @@ use kafka_protocol::messages::{
     ResponseHeader, TopicName,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::storage::batch;
@@ -55,6 +56,24 @@ struct Metadata {
     topic_id: Uuid,
     partitions: Vec<Leader>,
 }
+
+#[derive(Debug)]
+struct UnavailableOffset {
+    partition: i32,
+    offset: i64,
+}
+
+impl Display for UnavailableOffset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "upstream partition {} offset {} is out of range",
+            self.partition, self.offset
+        )
+    }
+}
+
+impl std::error::Error for UnavailableOffset {}
 
 impl Source {
     pub fn open(bootstrap: &str, topic: &str) -> io::Result<Self> {
@@ -265,9 +284,55 @@ impl Source {
         Ok(aligned)
     }
 
-    pub fn fetch(&mut self, partition: i32, offset: i64) -> io::Result<Vec<Bytes>> {
-        let mut fetched = self.fetch_many(&[(partition, offset, None)], 500)?;
-        Ok(fetched.pop().unwrap().1)
+    pub fn verify_tail(
+        &mut self,
+        partition: i32,
+        base: i64,
+        next: i64,
+        digest: &[u8; 32],
+    ) -> io::Result<()> {
+        match self.fetch_many(&[(partition, base, None)], 500) {
+            Ok(fetched) => {
+                if !fetched[0]
+                    .1
+                    .first()
+                    .is_some_and(|bytes| Sha256::digest(bytes)[..] == *digest)
+                {
+                    return Err(invalid(format!(
+                        "source history differs at {}-{partition} offset {base}",
+                        self.topic.as_str()
+                    )));
+                }
+                Ok(())
+            }
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<UnavailableOffset>()) =>
+            {
+                // DeleteRecords can pass the last committed batch between ListOffsets
+                // and Fetch. Recheck the UUID-fenced bounds once. Only the digest
+                // probe may disappear; never move the durable ingestion cursor.
+                let (start, end) = self.bounds()?[partition as usize];
+                if next < start {
+                    return Err(invalid(format!(
+                        "source retention gap in {}[{partition}]: mirror needs {next}, earliest is {start}",
+                        self.topic.as_str()
+                    )));
+                }
+                if next > end {
+                    return Err(invalid(format!(
+                        "source truncated in {}[{partition}]: mirror head is {next}, source end is {end}",
+                        self.topic.as_str()
+                    )));
+                }
+                if base >= start {
+                    return Err(error);
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn fetch_many(
@@ -389,22 +454,23 @@ impl Source {
         bootstrap: bool,
     ) -> io::Result<Vec<Bytes>> {
         let partition = data.partition_index;
-        if data.error_code == ResponseError::OffsetOutOfRange.code() {
-            if bootstrap {
-                return Err(retry(
-                    "source retention advanced while probing a new mirror",
-                ));
-            }
-            return Err(invalid(format!(
-                "upstream partition {partition} offset {offset} is out of range or its source leader epoch is unverifiable"
-            )));
+        let out_of_range = data.error_code == ResponseError::OffsetOutOfRange.code();
+        if !out_of_range {
+            check_error("Fetch partition", data.error_code)?;
         }
-        check_error("Fetch partition", data.error_code)?;
         if data.diverging_epoch.epoch != -1 || data.diverging_epoch.end_offset != -1 {
             return Err(invalid(format!(
                 "upstream partition {partition} diverged at epoch {} ending at offset {} while fetching offset {offset}",
                 data.diverging_epoch.epoch, data.diverging_epoch.end_offset
             )));
+        }
+        if out_of_range {
+            if bootstrap {
+                return Err(retry(
+                    "source retention advanced while probing a new mirror",
+                ));
+            }
+            return Err(unavailable_offset(&data, offset));
         }
         let index = partition as usize;
         let start = data.log_start_offset;
@@ -415,6 +481,10 @@ impl Source {
                 "source retention advanced while probing a new mirror",
             ));
         }
+        if start > offset {
+            self.observed[index] = Some((start, end));
+            return Err(unavailable_offset(&data, offset));
+        }
         if !(start..=end).contains(&offset) {
             return Err(invalid(format!(
                 "upstream partition {partition} offset {offset} is outside retained range {start}..{end}"
@@ -424,6 +494,23 @@ impl Source {
         self.observed[index] = Some((start, end));
         Ok(batches)
     }
+}
+
+fn unavailable_offset(data: &PartitionData, offset: i64) -> io::Error {
+    if data
+        .records
+        .as_ref()
+        .is_some_and(|records| !records.is_empty())
+    {
+        return invalid("upstream out-of-range Fetch included unexpected record bytes");
+    }
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        UnavailableOffset {
+            partition: data.partition_index,
+            offset,
+        },
+    )
 }
 
 fn split_batches(
@@ -844,6 +931,64 @@ mod tests {
         assert_eq!(split_batches(bytes.clone(), 12, 14, true).unwrap().len(), 1);
         assert!(split_batches(bytes.clone(), 12, 14, false).is_err());
         assert!(split_batches(bytes, 14, 15, true).is_err());
+    }
+
+    #[test]
+    fn only_unavailable_offsets_can_refresh_the_committed_tail_probe() {
+        use kafka_protocol::messages::fetch_response::EpochEndOffset;
+        let mut source = Source {
+            cluster_id: "test".into(),
+            topic_id: Uuid::new_v4(),
+            bootstrap: vec![],
+            topic: TopicName(StrBytes::from_static_str("topic")),
+            first_partition: 0,
+            observed: vec![Some((0, 12))],
+            wire: Wire::default(),
+            partitions: vec![Leader {
+                address: String::new(),
+                epoch: 1,
+            }],
+        };
+        let advanced = PartitionData::default()
+            .with_partition_index(0)
+            .with_log_start_offset(12)
+            .with_high_watermark(12);
+        let out_of_range = PartitionData::default()
+            .with_partition_index(0)
+            .with_error_code(ResponseError::OffsetOutOfRange.code());
+        for (response, refresh) in [
+            (out_of_range.clone(), true),
+            (advanced.clone(), true),
+            (
+                advanced
+                    .clone()
+                    .with_error_code(ResponseError::TopicAuthorizationFailed.code()),
+                false,
+            ),
+            (
+                out_of_range.with_diverging_epoch(
+                    EpochEndOffset::default().with_epoch(1).with_end_offset(8),
+                ),
+                false,
+            ),
+            (
+                advanced
+                    .clone()
+                    .with_records(Some(Bytes::from_static(b"malformed"))),
+                false,
+            ),
+            (advanced.with_log_start_offset(11), false), // the previously observed start was 12
+        ] {
+            let error = source.decode_partition(response, 10, false).unwrap_err();
+            assert_eq!(
+                error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<UnavailableOffset>()),
+                refresh,
+                "{error}"
+            );
+            assert!(!retryable(&error)); // ordinary consumption never skips an unavailable offset
+        }
     }
 
     #[test]
